@@ -23,20 +23,22 @@ Dispatch logs: `~/.local/share/backlog/logs/`.
 ## MCP Tools Reference
 
 ### backlog_register (full only)
-Register or upsert a service. Uses `ON CONFLICT(name) DO UPDATE`.
+Register or upsert a service. Uses `ON CONFLICT(name) DO UPDATE`. The workdir **must** be inside a git repository — registration fails otherwise.
 - `name` (str, required) — unique service name
 - `description` (str, required) — what the service does (used for search)
+- `workdir` (str, required) — absolute path to the service's directory; must be inside a git repo
 - `owner` (str, default "") — person/team/agent
 - `tags` (list[str] | None, default None) — categorization tags
-- `workdir` (str, default "") — absolute path; required for dispatch to work
 
 ### backlog_search (full only)
-LIKE search across service name, description, owner, tags.
+LIKE search across service name, description, owner, tags. Paginated.
 - `query` (str, required) — search term
-- `include_tickets` (bool, default false) — also return open tickets per match
+- `include_tickets` (bool, default false) — also return open tickets per match (limited by `take`)
+- `skip` (int, default 0) — results to skip
+- `take` (int, default 10, max 100) — max results to return
 
 ### backlog_submit (full only)
-Create a ticket against a service ID. Spawns `backlog-dispatch` if the binary is on PATH.
+Create a ticket against a service ID. Spawns `backlog-dispatch` if the binary is on PATH. Automatically captures `source_hash` — the service repo's HEAD at submission time — by checking the service's `workdir` or falling back to `~/workplace/<service_name>/`.
 - `service_id` (int, required)
 - `title` (str, required)
 - `body` (str, default "")
@@ -44,9 +46,11 @@ Create a ticket against a service ID. Spawns `backlog-dispatch` if the binary is
 - `severity` (str, default "medium") — low|medium|high|critical
 - `status` (str, default "open") — any valid status
 - `reporter` (str, default "")
+- `requester` (str, default "user") — who requested the fix: `user` | `service` | `qa`
 - `assignee` (str, default "")
 - `blocked_by` (int, default 0) — ticket ID, 0 = not blocked
 - `context` (str, default "") — error messages, stack traces, etc.
+- `commit_hash` (str, default "") — git commit hash, **required** when status is 'closed'
 
 ### backlog_pull (full only)
 Returns the single best ticket: highest severity, oldest, status open/todo, not blocked. All filters optional.
@@ -55,40 +59,75 @@ Returns the single best ticket: highest severity, oldest, status open/todo, not 
 - `wait_timeout` (int, default 300) — seconds
 
 ### backlog_list (full only)
-Paginated ticket listing with filters.
+Paginated ticket listing with filters. Uses skip/take pagination.
 - `service_name`, `status`, `type`, `severity`, `assignee` — filters
-- `page` (int, default 1), `page_size` (int, default 20, max 100)
+- `skip` (int, default 0) — results to skip
+- `take` (int, default 10, max 100) — max results to return
 - `wait` (bool, default false), `wait_timeout` (int, default 300)
 
 ### backlog_update (full only)
-Update any field on a ticket. `body` appends (with timestamp separator); `title` replaces.
+Update any field on a ticket. `body` appends (with timestamp separator); `title` replaces. **Status transitions are enforced** by the pipeline state machine — invalid transitions are rejected.
 - `ticket_id` (int, required)
-- `status`, `type`, `severity`, `assignee`, `blocked_by`, `title`, `body` — all optional
+- `status`, `type`, `severity`, `requester`, `assignee`, `blocked_by`, `title`, `body`, `commit_hash` — all optional
+- `requester`: `user` | `service` | `qa`
+- `commit_hash` is **required** when setting status to 'closed' (unless the ticket already has one)
+
+### backlog_request_input (full only)
+Request user input on a ticket. Sets status to `needs_input` and creates a form for the user to fill out in the dashboard. Returns to `todo` when the user responds.
+- `ticket_id` (int, required)
+- `reason` (str, required) — why input is needed (shown as form header)
+- `fields` (list[dict], required) — form field definitions, each with:
+  - `name` (str) — field identifier
+  - `type` (str) — text|textarea|radio|select|multiselect|checkbox
+  - `label` (str) — question shown to user
+  - `options` (list[str]) — choices for radio/select/multiselect
+  - `required` (bool, default true)
 
 ### backlog_comment (full only)
-Add a comment. Resets TTL if ticket is in an active status.
+Add a comment. Resets TTL if ticket is in an active status. Returns the new comment and total count.
 - `ticket_id` (int, required)
 - `body` (str, required)
 - `author` (str, default "")
 
 ### backlog_comments (full only)
-Get all comments on a ticket, ordered by created_at ASC.
+Get comments on a ticket, ordered by created_at ASC. Paginated.
 - `ticket_id` (int, required)
+- `skip` (int, default 0) — comments to skip
+- `take` (int, default 10, max 100) — max comments to return
 
 ### backlog_report (both modes)
-One-shot: searches for a service by hint, then submits a ticket. Tries exact name match first, then LIKE.
+One-shot: searches for a service by hint, then submits a ticket. Tries exact name match first, then LIKE. Also captures `source_hash` automatically.
 - `service_hint` (str, required) — name or keyword
 - `title` (str, required)
-- `body`, `type`, `severity`, `reporter`, `context` — same as submit
+- `body`, `type`, `severity`, `reporter`, `requester`, `context` — same as submit
 
 ## Ticket Lifecycle / State Machine
 
+Transitions are **enforced** — `backlog_update` rejects invalid status changes.
+
 ```
 open -> todo -> in_progress -> to_review -> under_review -> to_test -> testing -> done -> closed
-         ^                          |              |                       |
-         +--------------------------+--------------+-----------------------+
-                              (rejection: back to todo with comments)
+  |      ^                          |              |                       |
+  |      +--------------------------+--------------+-----------------------+
+  |                           (rejection: back to todo with comments)
+  |
+  +-> done  (staleness shortcut: triage finds it already fixed)
+  
+Any active status -> needs_input  (agent requests user input)
+needs_input -> todo              (user responds via dashboard)
 ```
+
+Valid transitions:
+- `open` → todo, done (staleness), needs_input
+- `todo` → in_progress, open, needs_input
+- `in_progress` → to_review, todo, needs_input
+- `to_review` → under_review, needs_input
+- `under_review` → to_test (approve), todo (reject), needs_input
+- `to_test` → testing, needs_input
+- `testing` → done (approve), todo (reject), needs_input
+- `done` → closed
+- `closed` → (terminal)
+- `needs_input` → todo
 
 **Active statuses** have a 15-minute TTL. If no update or comment occurs within 15 minutes:
 - `in_progress` reverts to `todo`
@@ -106,7 +145,7 @@ TTL is checked on every `get_db()` call. Comments on active tickets reset the ti
 
 ## Dispatch Pipeline
 
-The `backlog-dispatch` binary manages a 3-stage pipeline per ticket. It is spawned automatically by `backlog_submit`/`backlog_report` if the binary is on PATH and the service has a `workdir`.
+The `backlog-dispatch` binary manages a 3-stage pipeline per ticket. It is spawned automatically by `backlog_submit`/`backlog_report` if the binary is on PATH, the service has a `workdir`, and `dispatch_enabled` is true for the service.
 
 | Stage | Role | Pulls From | On Success | On Rejection | Tools |
 |-------|------|-----------|------------|-------------|-------|
@@ -125,7 +164,7 @@ backlog-dispatch --dump <ticket-id> # Print formatted ticket data to stdout
 ## Database Schema
 
 **services**: id, name (unique), description, owner, tags (JSON array), workdir, created_at
-**tickets**: id, service_id (FK), title, body, type, severity, status, reporter, assignee, context, blocked_by, in_progress_since, created_at, updated_at
+**tickets**: id, service_id (FK), title, body, type, severity, status, reporter, requester, assignee, context, blocked_by, commit_hash, source_hash, in_progress_since, created_at, updated_at
 **comments**: id, ticket_id (FK), author, body, created_at
 
 Indexes on tickets: service_id, status, type, severity. Index on comments: ticket_id.

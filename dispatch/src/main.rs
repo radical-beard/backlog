@@ -9,6 +9,7 @@ use std::time::Duration;
 
 const DB_PATH: &str = ".local/share/backlog/backlog.db";
 const LOG_DIR: &str = ".local/share/backlog/logs";
+const WORKTREE_DIR: &str = ".local/share/backlog/worktrees";
 const MAX_PIPELINE_ITERATIONS: usize = 10;
 const MAX_ACTIVE_WAITS: usize = 40; // 40 * 30s = 20 min, separate from pipeline iterations
 const SETTLE_DELAY: Duration = Duration::from_secs(5);
@@ -356,9 +357,13 @@ fn spawn_agent(role: &Role, prompt: &str, workdir: &str, log_file: &PathBuf) -> 
             let status = Command::new("claude")
                 .arg("-p")
                 .arg(prompt)
+                .arg("--output-format")
+                .arg("stream-json")
+                .arg("--verbose")
                 .arg("--allowedTools")
                 .arg(role.allowed_tools())
                 .current_dir(workdir)
+                .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status();
@@ -376,9 +381,13 @@ fn spawn_agent(role: &Role, prompt: &str, workdir: &str, log_file: &PathBuf) -> 
     let status = Command::new("claude")
         .arg("-p")
         .arg(prompt)
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--verbose")
         .arg("--allowedTools")
         .arg(role.allowed_tools())
         .current_dir(workdir)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(stderr_file))
         .status();
@@ -401,6 +410,161 @@ fn spawn_agent(role: &Role, prompt: &str, workdir: &str, log_file: &PathBuf) -> 
             false
         }
     }
+}
+
+fn worktree_dir(ticket_id: i64) -> PathBuf {
+    let home = env::var("HOME").expect("HOME not set");
+    PathBuf::from(home).join(WORKTREE_DIR).join(format!("ticket-{ticket_id}"))
+}
+
+fn worktree_branch(ticket_id: i64) -> String {
+    format!("ticket-{ticket_id}")
+}
+
+/// Create or update the worktree for a ticket. Returns the worktree path.
+fn setup_worktree(ticket_id: i64, repo_dir: &str) -> Result<PathBuf, String> {
+    let wt_path = worktree_dir(ticket_id);
+    let branch = worktree_branch(ticket_id);
+
+    if wt_path.is_dir() {
+        // Worktree exists — update it by rebasing on the main branch
+        eprintln!("backlog-dispatch: updating existing worktree at {}", wt_path.display());
+        // Fetch latest from the main repo's current branch
+        let main_branch = get_main_branch(repo_dir);
+        let status = Command::new("git")
+            .args(["rebase", &main_branch])
+            .current_dir(&wt_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                eprintln!("backlog-dispatch: worktree rebased on {main_branch}");
+            }
+            _ => {
+                // Rebase failed — abort and continue with current state
+                let _ = Command::new("git")
+                    .args(["rebase", "--abort"])
+                    .current_dir(&wt_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                eprintln!("backlog-dispatch: rebase failed, continuing with current worktree state");
+            }
+        }
+        return Ok(wt_path);
+    }
+
+    // Create parent dir
+    if let Some(parent) = wt_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    eprintln!("backlog-dispatch: creating worktree at {} (branch: {branch})", wt_path.display());
+
+    // Check if branch already exists (from a previous run that was cleaned up partially)
+    let branch_exists = Command::new("git")
+        .args(["rev-parse", "--verify", &branch])
+        .current_dir(repo_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let status = if branch_exists {
+        Command::new("git")
+            .args(["worktree", "add", &wt_path.to_string_lossy(), &branch])
+            .current_dir(repo_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status()
+    } else {
+        Command::new("git")
+            .args(["worktree", "add", "-b", &branch, &wt_path.to_string_lossy()])
+            .current_dir(repo_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status()
+    };
+
+    match status {
+        Ok(s) if s.success() => {
+            eprintln!("backlog-dispatch: worktree created");
+            Ok(wt_path)
+        }
+        Ok(s) => Err(format!("git worktree add exited with {}", s.code().unwrap_or(-1))),
+        Err(e) => Err(format!("failed to run git: {e}")),
+    }
+}
+
+/// Get the main branch name (main or master) for a repo.
+fn get_main_branch(repo_dir: &str) -> String {
+    for candidate in ["main", "master"] {
+        let ok = Command::new("git")
+            .args(["rev-parse", "--verify", candidate])
+            .current_dir(repo_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return candidate.to_string();
+        }
+    }
+    // Fallback: use HEAD
+    "HEAD".to_string()
+}
+
+/// Merge the worktree branch into main and clean up.
+fn merge_worktree(ticket_id: i64, repo_dir: &str) {
+    let wt_path = worktree_dir(ticket_id);
+    let branch = worktree_branch(ticket_id);
+    let main_branch = get_main_branch(repo_dir);
+
+    if !wt_path.is_dir() {
+        eprintln!("backlog-dispatch: no worktree to merge for ticket #{ticket_id}");
+        return;
+    }
+
+    eprintln!("backlog-dispatch: merging {branch} into {main_branch}");
+
+    // Merge in the main repo
+    let status = Command::new("git")
+        .args(["merge", &branch, "--no-edit"])
+        .current_dir(repo_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .status();
+
+    match status {
+        Ok(s) if s.success() => {
+            eprintln!("backlog-dispatch: merge successful");
+        }
+        _ => {
+            eprintln!("backlog-dispatch: merge failed — leaving worktree in place for manual resolution");
+            return;
+        }
+    }
+
+    // Remove worktree
+    let _ = Command::new("git")
+        .args(["worktree", "remove", &wt_path.to_string_lossy()])
+        .current_dir(repo_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    // Delete the branch
+    let _ = Command::new("git")
+        .args(["branch", "-d", &branch])
+        .current_dir(repo_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    eprintln!("backlog-dispatch: worktree cleaned up");
 }
 
 fn run_dispatch(ticket_id: i64) -> ExitCode {
@@ -442,6 +606,22 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+
+    // Set up worktree for isolated work
+    let agent_workdir = match setup_worktree(ticket_id, &{
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (_, svc) = load_ticket(&conn, ticket_id).unwrap();
+        svc.workdir
+    }) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("backlog-dispatch: failed to set up worktree: {e}");
+            eprintln!("backlog-dispatch: falling back to main workdir");
+            let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let (_, svc) = load_ticket(&conn, ticket_id).unwrap();
+            PathBuf::from(svc.workdir)
+        }
+    };
 
     // Pipeline loop — iteration only increments when an agent is spawned
     let mut iteration = 0;
@@ -502,6 +682,8 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
                     "backlog-dispatch: ticket #{} is {} — pipeline complete",
                     ticket_id, status
                 );
+                // Merge worktree branch into main and clean up
+                merge_worktree(ticket_id, &service.workdir);
                 return ExitCode::SUCCESS;
             }
             // Active statuses mean an agent is (or was) working.
@@ -529,7 +711,7 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
         active_waits = 0; // reset wait counter after a successful spawn
 
         let prompt = build_prompt(&role, &ticket, &service, &comments);
-        spawn_agent(&role, &prompt, &service.workdir, &log_file);
+        spawn_agent(&role, &prompt, agent_workdir.to_str().unwrap_or(&service.workdir), &log_file);
 
         // Let DB writes from the agent settle before re-reading
         thread::sleep(SETTLE_DELAY);

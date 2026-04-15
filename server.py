@@ -26,7 +26,6 @@ import asyncio
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -64,7 +63,8 @@ mcp = FastMCP("backlog")
 
 VALID_TYPES = ("bug", "feature", "task", "improvement", "question", "triage")
 VALID_SEVERITIES = ("low", "medium", "high", "critical")
-VALID_STATUSES = ("open", "todo", "in_progress", "to_review", "under_review", "to_test", "testing", "done", "closed")
+VALID_STATUSES = ("open", "todo", "in_progress", "to_review", "under_review", "to_test", "testing", "done", "closed", "needs_input")
+VALID_REQUESTERS = ("user", "service", "qa")
 
 ACTIVE_TTL = timedelta(minutes=15)
 # Active statuses and what they revert to when TTL expires
@@ -72,6 +72,23 @@ ACTIVE_STATUS_REVERT = {
     "in_progress":  "todo",
     "under_review": "to_review",
     "testing":      "to_test",
+}
+
+# Enforce the pipeline state machine — only these transitions are allowed.
+# open→done is the staleness-check shortcut (triage finds it already fixed).
+# Any active status can go to needs_input (agent requests user input).
+# needs_input→todo returns the ticket to the queue after user responds.
+VALID_TRANSITIONS = {
+    "open":         ("todo", "done", "needs_input"),
+    "todo":         ("in_progress", "open", "needs_input"),
+    "in_progress":  ("to_review", "todo", "needs_input"),
+    "to_review":    ("under_review", "needs_input"),
+    "under_review": ("to_test", "todo", "needs_input"),
+    "to_test":      ("testing", "needs_input"),
+    "testing":      ("done", "todo", "needs_input"),
+    "done":         ("closed",),
+    "closed":       (),
+    "needs_input":  ("todo",),
 }
 DEFAULT_WAIT_TIMEOUT = 300  # 5 minutes
 POLL_INTERVAL = 5  # seconds between checks when waiting
@@ -85,13 +102,15 @@ async def get_db() -> aiosqlite.Connection:
     await db.executescript(
         """
         CREATE TABLE IF NOT EXISTS services (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            name        TEXT    NOT NULL UNIQUE,
-            description TEXT    NOT NULL DEFAULT '',
-            owner       TEXT    NOT NULL DEFAULT '',
-            tags        TEXT    NOT NULL DEFAULT '[]',
-            workdir     TEXT    NOT NULL DEFAULT '',
-            created_at  TEXT    NOT NULL
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            name             TEXT    NOT NULL UNIQUE,
+            description      TEXT    NOT NULL DEFAULT '',
+            owner            TEXT    NOT NULL DEFAULT '',
+            tags             TEXT    NOT NULL DEFAULT '[]',
+            workdir          TEXT    NOT NULL DEFAULT '',
+            dispatch_enabled INTEGER NOT NULL DEFAULT 1,
+            max_concurrency  INTEGER NOT NULL DEFAULT 1,
+            created_at       TEXT    NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS tickets (
@@ -103,9 +122,12 @@ async def get_db() -> aiosqlite.Connection:
             severity    TEXT    NOT NULL DEFAULT 'medium',
             status      TEXT    NOT NULL DEFAULT 'open',
             reporter    TEXT    NOT NULL DEFAULT '',
+            requester   TEXT    NOT NULL DEFAULT 'user',
             assignee    TEXT    NOT NULL DEFAULT '',
             context     TEXT    NOT NULL DEFAULT '',
             blocked_by  INTEGER NOT NULL DEFAULT 0,
+            commit_hash TEXT    NOT NULL DEFAULT '',
+            source_hash TEXT    NOT NULL DEFAULT '',
             created_at  TEXT    NOT NULL,
             updated_at  TEXT    NOT NULL
         );
@@ -124,6 +146,20 @@ async def get_db() -> aiosqlite.Connection:
         );
 
         CREATE INDEX IF NOT EXISTS idx_comments_ticket ON comments(ticket_id);
+
+        CREATE TABLE IF NOT EXISTS user_requests (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_id   INTEGER NOT NULL REFERENCES tickets(id),
+            reason      TEXT    NOT NULL DEFAULT '',
+            form_schema TEXT    NOT NULL DEFAULT '[]',
+            response    TEXT    NOT NULL DEFAULT '',
+            status      TEXT    NOT NULL DEFAULT 'pending',
+            created_at  TEXT    NOT NULL,
+            answered_at TEXT    NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_user_requests_ticket ON user_requests(ticket_id);
+        CREATE INDEX IF NOT EXISTS idx_user_requests_status ON user_requests(status);
         """
     )
     # Migrate existing DBs: add columns that may not exist yet
@@ -139,7 +175,32 @@ async def get_db() -> aiosqlite.Connection:
     except Exception:
         pass
     try:
+        await db.execute("ALTER TABLE tickets ADD COLUMN commit_hash TEXT NOT NULL DEFAULT ''")
+        await db.commit()
+    except Exception:
+        pass
+    try:
+        await db.execute("ALTER TABLE tickets ADD COLUMN source_hash TEXT NOT NULL DEFAULT ''")
+        await db.commit()
+    except Exception:
+        pass
+    try:
+        await db.execute("ALTER TABLE tickets ADD COLUMN requester TEXT NOT NULL DEFAULT 'user'")
+        await db.commit()
+    except Exception:
+        pass
+    try:
         await db.execute("ALTER TABLE services ADD COLUMN workdir TEXT NOT NULL DEFAULT ''")
+        await db.commit()
+    except Exception:
+        pass
+    try:
+        await db.execute("ALTER TABLE services ADD COLUMN dispatch_enabled INTEGER NOT NULL DEFAULT 1")
+        await db.commit()
+    except Exception:
+        pass
+    try:
+        await db.execute("ALTER TABLE services ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 1")
         await db.commit()
     except Exception:
         pass
@@ -189,23 +250,39 @@ async def _check_cycle(db: aiosqlite.Connection, ticket_id: int, blocked_by: int
     return None
 
 
-def _try_dispatch(ticket_id: int) -> None:
-    """Fire-and-forget: launch backlog-dispatch for a new ticket if the binary exists."""
-    binary = shutil.which("backlog-dispatch")
-    if not binary:
-        return
+def _is_git_repo(path: str) -> bool:
+    """Check whether a directory is inside a git repository."""
     try:
-        log_dir = os.path.join(DATA_DIR, "logs")
-        os.makedirs(log_dir, exist_ok=True)
-        log_file = open(os.path.join(log_dir, f"dispatch-{ticket_id}.log"), "a")
-        subprocess.Popen(
-            [binary, str(ticket_id)],
-            stdout=log_file,
-            stderr=log_file,
-            start_new_session=True,
+        result = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            cwd=path,
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
-    except Exception as e:
-        log.warning("backlog-dispatch failed to start: %s", e)
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_source_hash(workdir: str) -> str:
+    """Get the current HEAD commit hash for a service's git repo.
+
+    Returns empty string on failure (e.g. repo has no commits yet).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except Exception:
+        pass
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -218,33 +295,58 @@ if not args.report_only:
     async def backlog_register(
         name: str,
         description: str,
+        workdir: str,
         owner: str = "",
         tags: list[str] | None = None,
-        workdir: str = "",
+        max_concurrency: int = 1,
     ) -> str:
         """Register a service or team in the backlog system.
+
+        Before registering, use backlog_search to check if the service already
+        exists. Duplicate registrations for the same project will cause tickets
+        to be filed against the wrong service. Uses ON CONFLICT(name) DO UPDATE,
+        so re-registering with the same name updates the existing entry.
 
         Args:
             name: Unique service name (e.g. "auth-service", "payment-api")
             description: What this service does — used for search matching
+            workdir: Absolute path to the service's working directory — must be inside a git repository
             owner: Who owns this service (person, team, or agent name)
             tags: Optional list of tags for categorization
-            workdir: Absolute path to the service's working directory (used by backlog-dispatch to launch agents)
+            max_concurrency: Max dispatch agents running simultaneously for this service (default: 1)
         """
+        workdir = os.path.realpath(workdir)
+        if not os.path.isdir(workdir):
+            return json.dumps({"ok": False, "error": f"workdir does not exist or is not a directory: {workdir}"})
+        if not _is_git_repo(workdir):
+            return json.dumps({"ok": False, "error": f"workdir is not inside a git repository: {workdir}. A service must be backed by a git repo to be registered."})
         db = await get_db()
         try:
+            # Check if another service already uses this workdir
+            cursor = await db.execute(
+                "SELECT id, name FROM services WHERE workdir = ? AND name != ?",
+                (workdir, name),
+            )
+            existing = await cursor.fetchone()
+            if existing:
+                return json.dumps({
+                    "ok": False,
+                    "error": f"Registration failed: service '{existing['name']}' (id: {existing['id']}) is already registered for {workdir}",
+                })
+
             ts = now_iso()
             await db.execute(
                 """
-                INSERT INTO services (name, description, owner, tags, workdir, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO services (name, description, owner, tags, workdir, max_concurrency, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
-                    description = excluded.description,
-                    owner       = excluded.owner,
-                    tags        = excluded.tags,
-                    workdir     = excluded.workdir
+                    description     = excluded.description,
+                    owner           = excluded.owner,
+                    tags            = excluded.tags,
+                    workdir         = excluded.workdir,
+                    max_concurrency = excluded.max_concurrency
                 """,
-                (name, description, owner, json.dumps(tags or []), workdir, ts),
+                (name, description, owner, json.dumps(tags or []), workdir, max_concurrency, ts),
             )
             await db.commit()
 
@@ -262,6 +364,8 @@ if not args.report_only:
     async def backlog_search(
         query: str,
         include_tickets: bool = False,
+        skip: int = 0,
+        take: int = 10,
     ) -> str:
         """Search for services registered in the backlog system.
 
@@ -269,30 +373,44 @@ if not args.report_only:
 
         Args:
             query: Search term — matched against service name, description, owner, and tags
-            include_tickets: If true, also return open tickets for each matched service
+            include_tickets: If true, also return open tickets for each matched service (limited by take)
+            skip: Number of results to skip (default: 0)
+            take: Max number of results to return (default: 10)
         """
+        take = min(max(take, 1), 100)
+        skip = max(skip, 0)
         db = await get_db()
         try:
             like = f"%{query}%"
+            count_cursor = await db.execute(
+                """
+                SELECT COUNT(*) FROM services
+                WHERE name LIKE ? OR description LIKE ? OR owner LIKE ? OR tags LIKE ?
+                """,
+                (like, like, like, like),
+            )
+            total = (await count_cursor.fetchone())[0]
+
             cursor = await db.execute(
                 """
                 SELECT * FROM services
                 WHERE name LIKE ? OR description LIKE ? OR owner LIKE ? OR tags LIKE ?
                 ORDER BY name
+                LIMIT ? OFFSET ?
                 """,
-                (like, like, like, like),
+                (like, like, like, like, take, skip),
             )
             services = [row_to_dict(r) for r in await cursor.fetchall()]
 
             if include_tickets:
                 for svc in services:
                     tc = await db.execute(
-                        "SELECT * FROM tickets WHERE service_id = ? AND status = 'open' ORDER BY created_at DESC",
-                        (svc["id"],),
+                        "SELECT * FROM tickets WHERE service_id = ? AND status IN ('open', 'todo') ORDER BY created_at DESC LIMIT ?",
+                        (svc["id"], take),
                     )
                     svc["open_tickets"] = [row_to_dict(r) for r in await tc.fetchall()]
 
-            return json.dumps({"ok": True, "results": services}, indent=2, default=str)
+            return json.dumps({"ok": True, "results": services, "total": total, "skip": skip, "take": take}, indent=2, default=str)
         finally:
             await db.close()
 
@@ -305,13 +423,17 @@ if not args.report_only:
         severity: str = "medium",
         status: str = "open",
         reporter: str = "",
+        requester: str = "user",
         assignee: str = "",
         blocked_by: int = 0,
         context: str = "",
+        commit_hash: str = "",
     ) -> str:
         """Submit a ticket to a specific service by ID.
 
-        Use backlog_search first to find the right service_id.
+        Use backlog_search first to find the right service_id. Verify the
+        returned service matches the project you intend — submitting against
+        the wrong service_id will misroute the ticket.
 
         Args:
             service_id: The ID of the service to file the ticket against
@@ -321,9 +443,11 @@ if not args.report_only:
             severity: One of: low, medium, high, critical (default: medium)
             status: Initial status — one of: open, todo, in_progress, done, closed (default: open)
             reporter: Who is reporting this (agent name, user, etc.)
+            requester: Who requested the fix — one of: user, service, qa (default: user). Use 'service' when an agent working on another service files the ticket, 'qa' for tester agents.
             assignee: Who should work on this (agent name, user, etc.)
             blocked_by: Ticket ID that must be completed before this one can be worked on (0 = not blocked)
             context: Additional context — e.g. error messages, stack traces, reproduction steps
+            commit_hash: Git commit hash — required when status is 'closed'
         """
         if type not in VALID_TYPES:
             return json.dumps({"ok": False, "error": f"type must be one of: {', '.join(VALID_TYPES)}"})
@@ -331,6 +455,10 @@ if not args.report_only:
             return json.dumps({"ok": False, "error": f"severity must be one of: {', '.join(VALID_SEVERITIES)}"})
         if status not in VALID_STATUSES:
             return json.dumps({"ok": False, "error": f"status must be one of: {', '.join(VALID_STATUSES)}"})
+        if requester not in VALID_REQUESTERS:
+            return json.dumps({"ok": False, "error": f"requester must be one of: {', '.join(VALID_REQUESTERS)}"})
+        if status == "closed" and not commit_hash:
+            return json.dumps({"ok": False, "error": "commit_hash is required when closing a ticket"})
 
         db = await get_db()
         try:
@@ -348,20 +476,19 @@ if not args.report_only:
 
             ts = now_iso()
             ip_since = ts if status in ACTIVE_STATUS_REVERT else ""
+            source_hash = _resolve_source_hash(svc["workdir"])
             cursor = await db.execute(
                 """
-                INSERT INTO tickets (service_id, title, body, "type", severity, status, reporter, assignee, blocked_by, context, in_progress_since, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO tickets (service_id, title, body, "type", severity, status, reporter, requester, assignee, blocked_by, context, commit_hash, source_hash, in_progress_since, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (service_id, title, body, type, severity, status, reporter, assignee, blocked_by, context, ip_since, ts, ts),
+                (service_id, title, body, type, severity, status, reporter, requester, assignee, blocked_by, context, commit_hash, source_hash, ip_since, ts, ts),
             )
             await db.commit()
             ticket_id = cursor.lastrowid
 
             tc = await db.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,))
             ticket = row_to_dict(await tc.fetchone())
-
-            _try_dispatch(ticket_id)
 
             return json.dumps(
                 {
@@ -482,8 +609,8 @@ if not args.report_only:
         type: str | None,
         severity: str | None,
         assignee: str | None,
-        page: int,
-        page_size: int,
+        skip: int,
+        take: int,
     ) -> dict:
         """Run the list query and return the result dict."""
         conditions: list[str] = []
@@ -513,8 +640,7 @@ if not args.report_only:
         )
         total = (await count_cursor.fetchone())[0]
 
-        offset = (page - 1) * page_size
-        query_params = params + [page_size, offset]
+        query_params = params + [take, skip]
 
         cursor = await db.execute(
             f"""
@@ -537,15 +663,13 @@ if not args.report_only:
             query_params,
         )
         tickets = [row_to_dict(r) for r in await cursor.fetchall()]
-        total_pages = (total + page_size - 1) // page_size if total else 0
 
         return {
             "ok": True,
             "tickets": tickets,
-            "page": page,
-            "page_size": page_size,
+            "skip": skip,
+            "take": take,
             "total": total,
-            "total_pages": total_pages,
         }
 
     @mcp.tool()
@@ -555,8 +679,8 @@ if not args.report_only:
         type: str | None = None,
         severity: str | None = None,
         assignee: str | None = None,
-        page: int = 1,
-        page_size: int = 20,
+        skip: int = 0,
+        take: int = 10,
         wait: bool = False,
         wait_timeout: int = DEFAULT_WAIT_TIMEOUT,
     ) -> str:
@@ -572,8 +696,8 @@ if not args.report_only:
             type: Filter by ticket type: bug, feature, task, improvement, question, triage
             severity: Filter by severity: low, medium, high, critical
             assignee: Filter by assignee (exact match)
-            page: Page number, starting at 1 (default: 1)
-            page_size: Tickets per page (default: 20, max: 100)
+            skip: Number of results to skip (default: 0)
+            take: Max number of results to return (default: 10, max: 100)
             wait: If true, block until at least one matching ticket exists or timeout is reached (default: false)
             wait_timeout: Max seconds to wait when wait=True (default: 300 = 5 minutes)
         """
@@ -583,16 +707,15 @@ if not args.report_only:
             return json.dumps({"ok": False, "error": f"type must be one of: {', '.join(VALID_TYPES)}"})
         if severity and severity not in VALID_SEVERITIES:
             return json.dumps({"ok": False, "error": f"severity must be one of: {', '.join(VALID_SEVERITIES)}"})
-        if page < 1:
-            return json.dumps({"ok": False, "error": "page must be >= 1"})
-        page_size = min(max(page_size, 1), 100)
+        take = min(max(take, 1), 100)
+        skip = max(skip, 0)
 
         deadline = datetime.now(timezone.utc) + timedelta(seconds=wait_timeout) if wait else None
 
         while True:
             db = await get_db()
             try:
-                result = await _list_tickets(db, service_name, status, type, severity, assignee, page, page_size)
+                result = await _list_tickets(db, service_name, status, type, severity, assignee, skip, take)
             finally:
                 await db.close()
 
@@ -607,22 +730,30 @@ if not args.report_only:
         status: str | None = None,
         type: str | None = None,
         severity: str | None = None,
+        requester: str | None = None,
         assignee: str | None = None,
         blocked_by: int | None = None,
         title: str | None = None,
         body: str | None = None,
+        commit_hash: str | None = None,
+        force: bool = False,
     ) -> str:
         """Update any field on a ticket.
 
+        Status transitions are enforced by the pipeline state machine.
+        Invalid transitions (e.g. in_progress -> done) will be rejected.
+
         Args:
             ticket_id: The ticket to update
-            status: New status: open, todo, in_progress, done, closed
+            status: New status — must be a valid transition from the current status
             type: New type: bug, feature, task, improvement, question, triage
             severity: New severity: low, medium, high, critical
+            requester: Who requested the fix: user, service, qa
             assignee: New assignee (agent name, user, etc.)
             blocked_by: Ticket ID that blocks this one (0 to clear). Circular dependencies are rejected.
             title: Replace the ticket title
             body: Append to existing body (adds a timestamped --- separator)
+            commit_hash: Git commit hash — required when setting status to 'closed'
         """
         db = await get_db()
         try:
@@ -637,6 +768,12 @@ if not args.report_only:
             if status:
                 if status not in VALID_STATUSES:
                     return json.dumps({"ok": False, "error": f"status must be one of: {', '.join(VALID_STATUSES)}"})
+                current = ticket["status"]
+                allowed = VALID_TRANSITIONS.get(current, ())
+                if not force and status != current and status not in allowed:
+                    return json.dumps({"ok": False, "error": f"Invalid transition: '{current}' -> '{status}'. Allowed: {', '.join(allowed) or 'none'}"})
+                if status == "closed" and not commit_hash and not ticket["commit_hash"]:
+                    return json.dumps({"ok": False, "error": "commit_hash is required when closing a ticket"})
                 updates.append("status = ?")
                 params.append(status)
                 if status in ACTIVE_STATUS_REVERT:
@@ -657,6 +794,12 @@ if not args.report_only:
                     return json.dumps({"ok": False, "error": f"severity must be one of: {', '.join(VALID_SEVERITIES)}"})
                 updates.append("severity = ?")
                 params.append(severity)
+
+            if requester:
+                if requester not in VALID_REQUESTERS:
+                    return json.dumps({"ok": False, "error": f"requester must be one of: {', '.join(VALID_REQUESTERS)}"})
+                updates.append("requester = ?")
+                params.append(requester)
 
             if assignee is not None:
                 updates.append("assignee = ?")
@@ -683,6 +826,10 @@ if not args.report_only:
                 new_body = ticket["body"] + f"\n\n---\n{now_iso()}\n{body}" if ticket["body"] else body
                 updates.append("body = ?")
                 params.append(new_body)
+
+            if commit_hash is not None:
+                updates.append("commit_hash = ?")
+                params.append(commit_hash)
 
             if not updates:
                 return json.dumps({"ok": False, "error": "Nothing to update — provide at least one field to change"})
@@ -741,12 +888,16 @@ if not args.report_only:
 
             await db.commit()
 
-            # Return the comment and current ticket state
+            # Return the new comment and current ticket state
+            count_cursor = await db.execute(
+                "SELECT COUNT(*) FROM comments WHERE ticket_id = ?", (ticket_id,),
+            )
+            total_comments = (await count_cursor.fetchone())[0]
             cursor = await db.execute(
-                "SELECT * FROM comments WHERE ticket_id = ? ORDER BY created_at DESC",
+                "SELECT * FROM comments WHERE ticket_id = ? ORDER BY created_at DESC LIMIT 1",
                 (ticket_id,),
             )
-            comments = [row_to_dict(r) for r in await cursor.fetchall()]
+            new_comment = row_to_dict(await cursor.fetchone())
             cursor = await db.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,))
             updated_ticket = row_to_dict(await cursor.fetchone())
 
@@ -754,7 +905,8 @@ if not args.report_only:
                 {
                     "ok": True,
                     "ticket": updated_ticket,
-                    "comments": comments,
+                    "comment": new_comment,
+                    "total_comments": total_comments,
                     "message": f"Comment added to ticket #{ticket_id}",
                 },
                 indent=2,
@@ -766,12 +918,18 @@ if not args.report_only:
     @mcp.tool()
     async def backlog_comments(
         ticket_id: int,
+        skip: int = 0,
+        take: int = 10,
     ) -> str:
-        """Get all comments on a ticket.
+        """Get comments on a ticket.
 
         Args:
             ticket_id: The ticket to get comments for
+            skip: Number of comments to skip (default: 0)
+            take: Max number of comments to return (default: 10)
         """
+        take = min(max(take, 1), 100)
+        skip = max(skip, 0)
         db = await get_db()
         try:
             cursor = await db.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,))
@@ -779,13 +937,91 @@ if not args.report_only:
             if not ticket:
                 return json.dumps({"ok": False, "error": f"No ticket with id={ticket_id}"})
 
-            cursor = await db.execute(
-                "SELECT * FROM comments WHERE ticket_id = ? ORDER BY created_at ASC",
+            count_cursor = await db.execute(
+                "SELECT COUNT(*) FROM comments WHERE ticket_id = ?",
                 (ticket_id,),
+            )
+            total = (await count_cursor.fetchone())[0]
+
+            cursor = await db.execute(
+                "SELECT * FROM comments WHERE ticket_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+                (ticket_id, take, skip),
             )
             comments = [row_to_dict(r) for r in await cursor.fetchall()]
             return json.dumps(
-                {"ok": True, "ticket_id": ticket_id, "comments": comments, "count": len(comments)},
+                {"ok": True, "ticket_id": ticket_id, "comments": comments, "total": total, "skip": skip, "take": take},
+                indent=2,
+                default=str,
+            )
+        finally:
+            await db.close()
+
+    @mcp.tool()
+    async def backlog_request_input(
+        ticket_id: int,
+        reason: str,
+        fields: list[dict],
+    ) -> str:
+        """Request input from the user on a ticket.
+
+        Sets the ticket to 'needs_input' status and creates a form for the user
+        to fill out in the dashboard. Use this when you need a decision, clarification,
+        or approval before proceeding.
+
+        Args:
+            ticket_id: The ticket that needs user input
+            reason: Why you need input — shown as the form header
+            fields: List of form field definitions. Each field is a dict with:
+                - name (str, required): field identifier
+                - type (str, required): one of: text, textarea, radio, select, multiselect, checkbox
+                - label (str, required): question or label shown to the user
+                - options (list[str]): choices for radio, select, multiselect
+                - required (bool, default true): whether the field must be filled
+        """
+        if not fields:
+            return json.dumps({"ok": False, "error": "fields must contain at least one field definition"})
+
+        valid_field_types = ("text", "textarea", "radio", "select", "multiselect", "checkbox")
+        for f in fields:
+            if not isinstance(f, dict):
+                return json.dumps({"ok": False, "error": "Each field must be a dict"})
+            for k in ("name", "type", "label"):
+                if k not in f:
+                    return json.dumps({"ok": False, "error": f"Field missing required key: '{k}'"})
+            if f["type"] not in valid_field_types:
+                return json.dumps({"ok": False, "error": f"Field type must be one of: {', '.join(valid_field_types)}"})
+            if f["type"] in ("radio", "select", "multiselect") and not f.get("options"):
+                return json.dumps({"ok": False, "error": f"Field '{f['name']}' of type '{f['type']}' requires 'options'"})
+
+        db = await get_db()
+        try:
+            cursor = await db.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,))
+            ticket = await cursor.fetchone()
+            if not ticket:
+                return json.dumps({"ok": False, "error": f"No ticket with id={ticket_id}"})
+
+            current = ticket["status"]
+            allowed = VALID_TRANSITIONS.get(current, ())
+            if "needs_input" not in allowed:
+                return json.dumps({"ok": False, "error": f"Cannot request input from status '{current}'. Allowed transitions: {', '.join(allowed)}"})
+
+            ts = now_iso()
+            await db.execute(
+                "UPDATE tickets SET status = 'needs_input', in_progress_since = '', updated_at = ? WHERE id = ?",
+                (ts, ticket_id),
+            )
+            await db.execute(
+                "INSERT INTO user_requests (ticket_id, reason, form_schema, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+                (ticket_id, reason, json.dumps(fields), ts),
+            )
+            await db.execute(
+                "INSERT INTO comments (ticket_id, author, body, created_at) VALUES (?, 'system', ?, ?)",
+                (ticket_id, f"User input requested: {reason}", ts),
+            )
+            await db.commit()
+
+            return json.dumps(
+                {"ok": True, "ticket_id": ticket_id, "message": f"Ticket #{ticket_id} moved to needs_input. Waiting for user response."},
                 indent=2,
                 default=str,
             )
@@ -805,6 +1041,7 @@ async def backlog_report(
     type: str = "triage",
     severity: str = "medium",
     reporter: str = "",
+    requester: str = "user",
     context: str = "",
 ) -> str:
     """Report an issue with a service. This is the primary tool for sub-agents.
@@ -819,12 +1056,15 @@ async def backlog_report(
         type: Ticket type — one of: bug, feature, task, improvement, question, triage (default: triage)
         severity: One of: low, medium, high, critical (default: medium)
         reporter: Who is reporting (your agent name or role)
+        requester: Who requested the fix — one of: user, service, qa (default: user)
         context: Error messages, stack traces, reproduction steps, etc.
     """
     if type not in VALID_TYPES:
         return json.dumps({"ok": False, "error": f"type must be one of: {', '.join(VALID_TYPES)}"})
     if severity not in VALID_SEVERITIES:
         return json.dumps({"ok": False, "error": f"severity must be one of: {', '.join(VALID_SEVERITIES)}"})
+    if requester not in VALID_REQUESTERS:
+        return json.dumps({"ok": False, "error": f"requester must be one of: {', '.join(VALID_REQUESTERS)}"})
 
     db = await get_db()
     try:
@@ -865,17 +1105,16 @@ async def backlog_report(
             )
 
         ts = now_iso()
+        source_hash = _resolve_source_hash(svc["workdir"])
         cursor = await db.execute(
             """
-            INSERT INTO tickets (service_id, title, body, "type", severity, status, reporter, context, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)
+            INSERT INTO tickets (service_id, title, body, "type", severity, status, reporter, requester, context, source_hash, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?)
             """,
-            (svc["id"], title, body, type, severity, reporter, context, ts, ts),
+            (svc["id"], title, body, type, severity, reporter, requester, context, source_hash, ts, ts),
         )
         await db.commit()
         ticket_id = cursor.lastrowid
-
-        _try_dispatch(ticket_id)
 
         return json.dumps(
             {
@@ -883,6 +1122,7 @@ async def backlog_report(
                 "ticket_id": ticket_id,
                 "service": svc["name"],
                 "type": type,
+                "source_hash": source_hash,
                 "message": f"Ticket #{ticket_id} ({type}) filed against '{svc['name']}'. The {svc['owner'] or 'team'} will see it.",
             },
             indent=2,

@@ -35,8 +35,18 @@ server.DB_PATH = TEST_DB
 
 
 async def main():
+    # Setup: create a temp git repo for test services
+    import subprocess as _subprocess
+    import tempfile as _tempfile
+    _test_repo = _tempfile.mkdtemp(prefix="backlog_test_repo_")
+    _subprocess.run(["git", "init", _test_repo], capture_output=True)
+    _subprocess.run(["git", "-C", _test_repo, "commit", "--allow-empty", "-m", "init"], capture_output=True)
+    _test_head = _subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=_test_repo, capture_output=True, text=True,
+    ).stdout.strip()
+
     # 1. Register
-    r = json.loads(await server.backlog_register("test-auth", "Authentication service", "auth-team", ["auth", "login"]))
+    r = json.loads(await server.backlog_register("test-auth", "Authentication service", workdir=_test_repo, owner="auth-team", tags=["auth", "login"]))
     assert r["ok"], f"register failed: {r}"
     sid = r["service"]["id"]
     print(f"[PASS] registered service id={sid}")
@@ -104,25 +114,25 @@ async def main():
     print(f"[PASS] pull filtered by service_name returns highest severity")
 
     # 11. Pull excludes in_progress, done, closed
-    await server.backlog_update(tid3, status="in_progress")
+    await server.backlog_update(tid3, status="in_progress", force=True)
     r = json.loads(await server.backlog_pull())
     assert r["ok"]
     assert r["ticket"]["id"] == tid, f"expected #{tid} (high), got #{r['ticket']['id']} — critical should be excluded (in_progress)"
-    await server.backlog_update(tid3, status="open")  # restore for later tests
+    await server.backlog_update(tid3, status="open", force=True)  # restore for later tests
     print(f"[PASS] pull skips in_progress tickets")
 
     # 12. Pull returns None when nothing available
     # Move all tickets out of pullable states temporarily
-    await server.backlog_update(tid, status="done")
-    await server.backlog_update(tid2, status="done")
-    await server.backlog_update(tid3, status="done")
+    await server.backlog_update(tid, status="done", force=True)
+    await server.backlog_update(tid2, status="done", force=True)
+    await server.backlog_update(tid3, status="done", force=True)
     r = json.loads(await server.backlog_pull())
     assert r["ok"] and r["ticket"] is None
     print(f"[PASS] pull returns None when no tickets available")
     # Restore
-    await server.backlog_update(tid, status="open")
-    await server.backlog_update(tid2, status="todo")
-    await server.backlog_update(tid3, status="open")
+    await server.backlog_update(tid, status="open", force=True)
+    await server.backlog_update(tid2, status="todo", force=True)
+    await server.backlog_update(tid3, status="open", force=True)
 
     # 13. Pull picks oldest when same severity
     r = json.loads(await server.backlog_submit(sid, "Another high ticket", severity="high", status="open"))
@@ -130,10 +140,10 @@ async def main():
     r = json.loads(await server.backlog_pull(severity="high"))
     assert r["ok"]
     assert r["ticket"]["id"] == tid, f"expected older ticket #{tid}, got #{r['ticket']['id']}"
-    await server.backlog_update(tid_high2, status="closed")  # clean up
+    await server.backlog_update(tid_high2, status="closed", commit_hash="abc1234", force=True)  # clean up
     print(f"[PASS] pull picks oldest ticket at same severity")
 
-    # 15. Update — change status through the lifecycle
+    # 15. Update — change status through the lifecycle (valid transitions)
     r = json.loads(await server.backlog_update(tid, status="todo"))
     assert r["ok"] and r["ticket"]["status"] == "todo"
     print(f"[PASS] updated ticket #{tid} to todo")
@@ -142,9 +152,19 @@ async def main():
     assert r["ok"] and r["ticket"]["status"] == "in_progress"
     print(f"[PASS] updated ticket #{tid} to in_progress")
 
+    # in_progress -> done is NOT valid (must go through review/test)
+    r = json.loads(await server.backlog_update(tid, status="done"))
+    assert not r["ok"] and "Invalid transition" in r["error"]
+    print(f"[PASS] in_progress -> done rejected by state machine")
+
+    # Follow valid pipeline: in_progress -> to_review -> ... -> done
+    await server.backlog_update(tid, status="to_review")
+    await server.backlog_update(tid, status="under_review")
+    await server.backlog_update(tid, status="to_test")
+    await server.backlog_update(tid, status="testing")
     r = json.loads(await server.backlog_update(tid, status="done"))
     assert r["ok"] and r["ticket"]["status"] == "done"
-    print(f"[PASS] updated ticket #{tid} to done")
+    print(f"[PASS] updated ticket #{tid} to done via full pipeline")
 
     # 16. Update — change type
     r = json.loads(await server.backlog_update(tid, type="bug"))
@@ -161,10 +181,17 @@ async def main():
     assert r["ok"] and r["ticket"]["title"] == "Login broken (confirmed)"
     print(f"[PASS] updated ticket #{tid} title")
 
-    # 19. Update — close a ticket
+    # 19. Update — close a ticket requires commit_hash
+    # First move tid3 to done via staleness shortcut (open -> done is valid)
+    await server.backlog_update(tid3, status="done")
     r = json.loads(await server.backlog_update(tid3, status="closed"))
+    assert not r["ok"] and "commit_hash" in r["error"]
+    print(f"[PASS] closing without commit_hash rejected")
+
+    r = json.loads(await server.backlog_update(tid3, status="closed", commit_hash="deadbeef1234"))
     assert r["ok"] and r["ticket"]["status"] == "closed"
-    print(f"[PASS] closed ticket #{tid3}")
+    assert r["ticket"]["commit_hash"] == "deadbeef1234"
+    print(f"[PASS] closed ticket #{tid3} with commit_hash")
 
     # 21. Report (one-shot) with type
     r = json.loads(await server.backlog_report("auth", "Token refresh fails", "Tokens expire immediately", type="bug", severity="medium", reporter="dogfood-agent"))
@@ -198,25 +225,26 @@ async def main():
     # 27. Add a comment to a ticket
     r = json.loads(await server.backlog_comment(tid, "Investigating root cause", author="debug-agent"))
     assert r["ok"]
-    assert len(r["comments"]) >= 1
-    assert r["comments"][0]["body"] == "Investigating root cause"
-    assert r["comments"][0]["author"] == "debug-agent"
+    assert r["comment"]["body"] == "Investigating root cause"
+    assert r["comment"]["author"] == "debug-agent"
+    assert r["total_comments"] == 1
     print(f"[PASS] added comment to ticket #{tid}")
 
     # 28. Add another comment
     r = json.loads(await server.backlog_comment(tid, "Found the issue — bad config", author="debug-agent"))
     assert r["ok"]
-    assert len(r["comments"]) >= 2
+    assert r["comment"]["body"] == "Found the issue — bad config"
+    assert r["total_comments"] == 2
     print(f"[PASS] added second comment to ticket #{tid}")
 
-    # 29. Read comments
+    # 29. Read comments (paginated)
     r = json.loads(await server.backlog_comments(tid))
     assert r["ok"]
-    assert r["count"] == 2
+    assert r["total"] == 2
     # Should be in chronological order
     assert r["comments"][0]["body"] == "Investigating root cause"
     assert r["comments"][1]["body"] == "Found the issue — bad config"
-    print(f"[PASS] read {r['count']} comments on ticket #{tid}")
+    print(f"[PASS] read {r['total']} comments on ticket #{tid}")
 
     # 30. Comment on nonexistent ticket
     r = json.loads(await server.backlog_comment(9999, "Hello"))
@@ -243,6 +271,7 @@ async def main():
     r = json.loads(await server.backlog_submit(sid, "TTL test ticket", type="bug", severity="low"))
     assert r["ok"]
     ttl_tid = r["ticket"]["id"]
+    await server.backlog_update(ttl_tid, status="todo")
     r = json.loads(await server.backlog_update(ttl_tid, status="in_progress"))
     assert r["ok"]
     assert r["ticket"]["in_progress_since"] != ""
@@ -256,6 +285,11 @@ async def main():
     print(f"[PASS] comment reset TTL on in_progress ticket")
 
     # 34. in_progress_since cleared when moving away from in_progress
+    # Move through pipeline to done (in_progress -> to_review -> ... -> done)
+    await server.backlog_update(ttl_tid, status="to_review")
+    await server.backlog_update(ttl_tid, status="under_review")
+    await server.backlog_update(ttl_tid, status="to_test")
+    await server.backlog_update(ttl_tid, status="testing")
     r = json.loads(await server.backlog_update(ttl_tid, status="done"))
     assert r["ok"]
     assert r["ticket"]["in_progress_since"] == ""
@@ -310,7 +344,7 @@ async def main():
     print(f"[PASS] pull excludes blocked tickets")
 
     # 39. Complete the blocker — blocked ticket should now be pullable
-    await server.backlog_update(blocker_id, status="done")
+    await server.backlog_update(blocker_id, status="done", force=True)
     r = json.loads(await server.backlog_pull(severity="critical"))
     assert r["ok"] and r["ticket"] is not None
     assert r["ticket"]["id"] == blocked_id, "blocked ticket should be pullable after blocker is done"
@@ -365,16 +399,17 @@ async def main():
 
     # --- List (paginated) ---
 
-    # 47. List all tickets
+    # 47. List all tickets (default take=10)
     r = json.loads(await server.backlog_list())
     assert r["ok"]
     assert r["total"] > 0
-    assert r["page"] == 1
-    assert len(r["tickets"]) <= r["page_size"]
+    assert r["skip"] == 0
+    assert len(r["tickets"]) <= r["take"]
+    assert len(r["tickets"]) <= 10  # default take
     # Each entry should have id, title, type, severity, status, comment_count
     t0 = r["tickets"][0]
     assert all(k in t0 for k in ("id", "title", "type", "severity", "status", "comment_count", "service_name"))
-    print(f"[PASS] list returns {r['total']} tickets, page 1 of {r['total_pages']}")
+    print(f"[PASS] list returns {r['total']} tickets (showing {len(r['tickets'])})")
 
     # 48. List with filter
     r = json.loads(await server.backlog_list(status="done"))
@@ -382,23 +417,23 @@ async def main():
     assert all(t["status"] == "done" for t in r["tickets"])
     print(f"[PASS] list filtered by status=done: {r['total']} tickets")
 
-    # 49. Pagination
-    r = json.loads(await server.backlog_list(page_size=2, page=1))
+    # 49. Skip/take pagination
+    r = json.loads(await server.backlog_list(take=2, skip=0))
     assert r["ok"]
     assert len(r["tickets"]) == 2
-    first_page_ids = [t["id"] for t in r["tickets"]]
-    r2 = json.loads(await server.backlog_list(page_size=2, page=2))
+    first_ids = [t["id"] for t in r["tickets"]]
+    r2 = json.loads(await server.backlog_list(take=2, skip=2))
     assert r2["ok"]
-    second_page_ids = [t["id"] for t in r2["tickets"]]
-    assert not set(first_page_ids) & set(second_page_ids), "pages should not overlap"
-    assert r["total_pages"] == r2["total_pages"]
-    print(f"[PASS] pagination works — page 1: {first_page_ids}, page 2: {second_page_ids}")
+    second_ids = [t["id"] for t in r2["tickets"]]
+    assert not set(first_ids) & set(second_ids), "skip/take windows should not overlap"
+    assert r["total"] == r2["total"]
+    print(f"[PASS] skip/take works — first: {first_ids}, next: {second_ids}")
 
-    # 50. Past last page returns empty
-    r = json.loads(await server.backlog_list(page=999))
+    # 50. Skip past all results returns empty
+    r = json.loads(await server.backlog_list(skip=9999))
     assert r["ok"]
     assert len(r["tickets"]) == 0
-    print(f"[PASS] past last page returns empty list")
+    print(f"[PASS] skip past end returns empty list")
 
     # --- Wait / polling ---
 
@@ -460,6 +495,7 @@ async def main():
     r = json.loads(await server.backlog_submit(sid, "Rejection test", type="bug", severity="low"))
     assert r["ok"]
     rej_tid = r["ticket"]["id"]
+    await server.backlog_update(rej_tid, status="todo")
     await server.backlog_update(rej_tid, status="in_progress")
     await server.backlog_update(rej_tid, status="to_review")
     await server.backlog_update(rej_tid, status="under_review")
@@ -482,18 +518,18 @@ async def main():
     r = json.loads(await server.backlog_submit(sid, "Exclude test", type="task", severity="critical"))
     excl_tid = r["ticket"]["id"]
     for excl_status in ["to_review", "under_review", "to_test", "testing"]:
-        await server.backlog_update(excl_tid, status=excl_status)
+        await server.backlog_update(excl_tid, status=excl_status, force=True)
         r = json.loads(await server.backlog_pull(assignee="", severity="critical"))
         # Should NOT return excl_tid
         if r["ticket"] is not None:
             assert r["ticket"]["id"] != excl_tid, f"pull should not return ticket in {excl_status} status"
-    await server.backlog_update(excl_tid, status="closed")  # clean up
+    await server.backlog_update(excl_tid, status="closed", commit_hash="cleanup123", force=True)  # clean up
     print(f"[PASS] pull excludes to_review/under_review/to_test/testing")
 
     # 60. TTL for under_review → to_review
     r = json.loads(await server.backlog_submit(sid, "TTL review test", type="bug", severity="low"))
     ttl_review_tid = r["ticket"]["id"]
-    await server.backlog_update(ttl_review_tid, status="under_review")
+    await server.backlog_update(ttl_review_tid, status="under_review", force=True)
     # Manually set stale timestamp
     _db = await _aiosqlite.connect(server.DB_PATH)
     stale_time = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
@@ -512,7 +548,7 @@ async def main():
     # 61. TTL for testing → to_test
     r = json.loads(await server.backlog_submit(sid, "TTL test test", type="bug", severity="low"))
     ttl_test_tid = r["ticket"]["id"]
-    await server.backlog_update(ttl_test_tid, status="testing")
+    await server.backlog_update(ttl_test_tid, status="testing", force=True)
     _db = await _aiosqlite.connect(server.DB_PATH)
     stale_time = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
     await _db.execute(
@@ -529,7 +565,7 @@ async def main():
     # 62. Comment resets TTL on under_review ticket
     r = json.loads(await server.backlog_submit(sid, "TTL comment review", type="task", severity="low"))
     ttl_cr_tid = r["ticket"]["id"]
-    r = json.loads(await server.backlog_update(ttl_cr_tid, status="under_review"))
+    r = json.loads(await server.backlog_update(ttl_cr_tid, status="under_review", force=True))
     ip1 = r["ticket"]["in_progress_since"]
     assert ip1 != ""
     await asyncio.sleep(0.1)
@@ -540,13 +576,267 @@ async def main():
     # 63. Comment resets TTL on testing ticket
     r = json.loads(await server.backlog_submit(sid, "TTL comment test", type="task", severity="low"))
     ttl_ct_tid = r["ticket"]["id"]
-    r = json.loads(await server.backlog_update(ttl_ct_tid, status="testing"))
+    r = json.loads(await server.backlog_update(ttl_ct_tid, status="testing", force=True))
     ip1 = r["ticket"]["in_progress_since"]
     assert ip1 != ""
     await asyncio.sleep(0.1)
     r = json.loads(await server.backlog_comment(ttl_ct_tid, "Still testing", author="tester"))
     assert r["ticket"]["in_progress_since"] != ip1
     print(f"[PASS] comment resets TTL on testing ticket")
+
+    # --- Commit hash on close ---
+
+    # 64. Submit with status=closed requires commit_hash
+    r = json.loads(await server.backlog_submit(sid, "Close on submit", type="task", status="closed"))
+    assert not r["ok"] and "commit_hash" in r["error"]
+    print(f"[PASS] submit with status=closed without commit_hash rejected")
+
+    r = json.loads(await server.backlog_submit(sid, "Close on submit", type="task", status="closed", commit_hash="abc1234567"))
+    assert r["ok"] and r["ticket"]["status"] == "closed"
+    assert r["ticket"]["commit_hash"] == "abc1234567"
+    print(f"[PASS] submit with status=closed and commit_hash succeeds")
+
+    # 65. Re-closing a ticket that already has a commit_hash doesn't require it again
+    r = json.loads(await server.backlog_submit(sid, "Reclose test", type="task"))
+    assert r["ok"]
+    reclose_tid = r["ticket"]["id"]
+    await server.backlog_update(reclose_tid, status="done", commit_hash="first_hash")
+    r = json.loads(await server.backlog_update(reclose_tid, status="closed"))
+    assert r["ok"] and r["ticket"]["status"] == "closed"
+    assert r["ticket"]["commit_hash"] == "first_hash"
+    print(f"[PASS] re-close with existing commit_hash does not require it again")
+
+    # 66. Updating commit_hash without closing is allowed
+    r = json.loads(await server.backlog_submit(sid, "Hash update test", type="task"))
+    assert r["ok"]
+    hash_tid = r["ticket"]["id"]
+    r = json.loads(await server.backlog_update(hash_tid, commit_hash="early_hash"))
+    assert r["ok"] and r["ticket"]["commit_hash"] == "early_hash"
+    print(f"[PASS] commit_hash can be set before closing")
+
+    # --- Source hash (auto-captured on submit) ---
+
+    # 67. source_hash captured from service workdir on submit
+    r = json.loads(await server.backlog_submit(sid, "Source hash test", type="task"))
+    assert r["ok"]
+    assert r["ticket"]["source_hash"] == _test_head, (
+        f"expected {_test_head}, got {r['ticket']['source_hash']!r}"
+    )
+    print(f"[PASS] source_hash captured from workdir ({_test_head[:8]})")
+
+    # 68. backlog_report also captures source_hash
+    r = json.loads(await server.backlog_report("test-auth", "Report source hash test", type="bug", reporter="test"))
+    assert r["ok"]
+    assert r["source_hash"] == _test_head
+    print(f"[PASS] backlog_report captures source_hash ({_test_head[:8]})")
+
+    # --- Register validation ---
+
+    # 69. Register without workdir that is a git repo fails
+    _no_git_dir = _tempfile.mkdtemp(prefix="backlog_test_nogit_")
+    r = json.loads(await server.backlog_register("bad-svc", "No git", workdir=_no_git_dir))
+    assert not r["ok"] and "git repository" in r["error"]
+    print(f"[PASS] register with non-git workdir rejected")
+
+    # 70. Register with nonexistent workdir fails
+    r = json.loads(await server.backlog_register("bad-svc2", "Missing dir", workdir="/tmp/nonexistent_xyz_12345"))
+    assert not r["ok"] and "does not exist" in r["error"]
+    print(f"[PASS] register with nonexistent workdir rejected")
+
+    # 70b. Register a second service with the same workdir fails
+    r = json.loads(await server.backlog_register("duplicate-workdir-svc", "Duplicate workdir", workdir=_test_repo))
+    assert not r["ok"], f"expected failure for duplicate workdir, got: {r}"
+    assert "already registered" in r["error"]
+    assert "test-auth" in r["error"]  # should mention existing service name
+    assert f"id: {sid}" in r["error"]  # should mention existing service id
+    print(f"[PASS] register with duplicate workdir rejected")
+
+    # 70c. Re-registering the same service (upsert) with same workdir still works
+    r = json.loads(await server.backlog_register("test-auth", "Authentication service (updated)", workdir=_test_repo, owner="auth-team-v2"))
+    assert r["ok"], f"upsert with same workdir should succeed: {r}"
+    assert r["service"]["description"] == "Authentication service (updated)"
+    assert r["service"]["owner"] == "auth-team-v2"
+    print(f"[PASS] re-register same service with same workdir succeeds (upsert)")
+
+    # 70d. Register a different service with a different workdir succeeds
+    _test_repo2 = _tempfile.mkdtemp(prefix="backlog_test_repo2_")
+    _subprocess.run(["git", "init", _test_repo2], capture_output=True)
+    _subprocess.run(["git", "-C", _test_repo2, "commit", "--allow-empty", "-m", "init"], capture_output=True)
+    r = json.loads(await server.backlog_register("other-svc", "Other service", workdir=_test_repo2))
+    assert r["ok"], f"register with different workdir should succeed: {r}"
+    print(f"[PASS] register different service with different workdir succeeds")
+
+    # 70e. After re-registering test-auth, the new workdir is still protected
+    r = json.loads(await server.backlog_register("yet-another-svc", "Yet another", workdir=_test_repo))
+    assert not r["ok"]
+    assert "already registered" in r["error"]
+    assert "test-auth" in r["error"]
+    print(f"[PASS] workdir still protected after upsert")
+
+    # 70f. Trailing-slash variant of an already-registered workdir is rejected
+    r = json.loads(await server.backlog_register("trailing-slash-svc", "Trailing slash", workdir=_test_repo + "/"))
+    assert not r["ok"], f"expected failure for trailing-slash workdir variant, got: {r}"
+    assert "already registered" in r["error"]
+    assert "test-auth" in r["error"]
+    print(f"[PASS] register with trailing-slash workdir variant rejected")
+
+    # 70g. Dot-component variant of an already-registered workdir is rejected
+    r = json.loads(await server.backlog_register("dot-component-svc", "Dot component", workdir=_test_repo + "/."))
+    assert not r["ok"], f"expected failure for dot-component workdir variant, got: {r}"
+    assert "already registered" in r["error"]
+    assert "test-auth" in r["error"]
+    print(f"[PASS] register with dot-component workdir variant rejected")
+
+    # --- Requester field ---
+
+    # 71. Default requester is 'user'
+    r = json.loads(await server.backlog_submit(sid, "Default requester", type="task"))
+    assert r["ok"]
+    assert r["ticket"]["requester"] == "user"
+    print(f"[PASS] default requester is 'user'")
+
+    # 72. Submit with requester='service'
+    r = json.loads(await server.backlog_submit(sid, "Service requester", type="bug", requester="service", reporter="auth-agent"))
+    assert r["ok"]
+    assert r["ticket"]["requester"] == "service"
+    print(f"[PASS] submit with requester='service'")
+
+    # 73. Submit with requester='qa'
+    r = json.loads(await server.backlog_submit(sid, "QA requester", type="bug", requester="qa", reporter="test-runner"))
+    assert r["ok"]
+    assert r["ticket"]["requester"] == "qa"
+    print(f"[PASS] submit with requester='qa'")
+
+    # 74. Invalid requester rejected
+    r = json.loads(await server.backlog_submit(sid, "Bad requester", requester="robot"))
+    assert not r["ok"] and "requester" in r["error"]
+    print(f"[PASS] invalid requester rejected on submit")
+
+    # 75. Update requester
+    upd_tid = json.loads(await server.backlog_submit(sid, "Requester update test", type="task"))["ticket"]["id"]
+    r = json.loads(await server.backlog_update(upd_tid, requester="qa"))
+    assert r["ok"] and r["ticket"]["requester"] == "qa"
+    print(f"[PASS] requester updated via backlog_update")
+
+    # 76. Invalid requester rejected on update
+    r = json.loads(await server.backlog_update(upd_tid, requester="robot"))
+    assert not r["ok"] and "requester" in r["error"]
+    print(f"[PASS] invalid requester rejected on update")
+
+    # 77. backlog_report with requester='service'
+    r = json.loads(await server.backlog_report("test-auth", "Cross-service issue", type="bug", requester="service", reporter="codesearch-agent"))
+    assert r["ok"]
+    print(f"[PASS] backlog_report with requester='service'")
+
+    # 78. backlog_report invalid requester rejected
+    r = json.loads(await server.backlog_report("test-auth", "Bad requester", requester="robot"))
+    assert not r["ok"] and "requester" in r["error"]
+    print(f"[PASS] invalid requester rejected on report")
+
+    # --- State machine enforcement ---
+
+    # 79. Invalid transition: in_progress -> done (must go through review/test)
+    sm_r = json.loads(await server.backlog_submit(sid, "State machine test", type="task"))
+    sm_tid = sm_r["ticket"]["id"]
+    await server.backlog_update(sm_tid, status="todo")
+    await server.backlog_update(sm_tid, status="in_progress")
+    r = json.loads(await server.backlog_update(sm_tid, status="done"))
+    assert not r["ok"] and "Invalid transition" in r["error"]
+    print(f"[PASS] state machine rejects in_progress -> done")
+
+    # 80. Invalid transition: todo -> done
+    await server.backlog_update(sm_tid, status="todo")
+    r = json.loads(await server.backlog_update(sm_tid, status="done"))
+    assert not r["ok"] and "Invalid transition" in r["error"]
+    print(f"[PASS] state machine rejects todo -> done")
+
+    # 81. Valid shortcut: open -> done (staleness check)
+    sm_r2 = json.loads(await server.backlog_submit(sid, "Staleness shortcut test", type="task"))
+    sm_tid2 = sm_r2["ticket"]["id"]
+    r = json.loads(await server.backlog_update(sm_tid2, status="done"))
+    assert r["ok"] and r["ticket"]["status"] == "done"
+    print(f"[PASS] state machine allows open -> done (staleness shortcut)")
+
+    # 82. Invalid transition: closed -> open (no going back from closed)
+    await server.backlog_update(sm_tid2, status="closed", commit_hash="abc")
+    r = json.loads(await server.backlog_update(sm_tid2, status="open"))
+    assert not r["ok"] and "Invalid transition" in r["error"]
+    print(f"[PASS] state machine rejects closed -> open")
+
+    # 83. force=True bypasses state machine
+    sm_r3 = json.loads(await server.backlog_submit(sid, "Force test", type="task"))
+    sm_tid3 = sm_r3["ticket"]["id"]
+    await server.backlog_update(sm_tid3, status="todo")
+    await server.backlog_update(sm_tid3, status="in_progress")
+    r = json.loads(await server.backlog_update(sm_tid3, status="done", force=True))
+    assert r["ok"] and r["ticket"]["status"] == "done"
+    print(f"[PASS] force=True bypasses state machine")
+
+    # --- needs_input / request_input ---
+
+    # 84. Request input on an in_progress ticket
+    ni_r = json.loads(await server.backlog_submit(sid, "Needs input test", type="feature"))
+    ni_tid = ni_r["ticket"]["id"]
+    await server.backlog_update(ni_tid, status="todo")
+    await server.backlog_update(ni_tid, status="in_progress")
+    r = json.loads(await server.backlog_request_input(
+        ni_tid,
+        "Which approach should I take?",
+        [
+            {"name": "approach", "type": "radio", "label": "Preferred approach", "options": ["Refactor existing", "New module"]},
+            {"name": "scope", "type": "multiselect", "label": "Affected components", "options": ["auth", "api", "ui"]},
+            {"name": "breaking_ok", "type": "checkbox", "label": "OK with breaking changes?"},
+            {"name": "notes", "type": "textarea", "label": "Additional notes", "required": False},
+        ],
+    ))
+    assert r["ok"]
+    assert r["ticket_id"] == ni_tid
+    print(f"[PASS] request_input moves ticket to needs_input")
+
+    # Verify ticket status changed
+    import aiosqlite as _aiosqlite2
+    _db2 = await _aiosqlite2.connect(server.DB_PATH)
+    _db2.row_factory = _aiosqlite2.Row
+    cur = await _db2.execute("SELECT status FROM tickets WHERE id = ?", (ni_tid,))
+    row = await cur.fetchone()
+    assert row["status"] == "needs_input"
+    # Verify user_request was created
+    cur = await _db2.execute("SELECT * FROM user_requests WHERE ticket_id = ? AND status = 'pending'", (ni_tid,))
+    req = await cur.fetchone()
+    assert req is not None
+    schema = json.loads(req["form_schema"])
+    assert len(schema) == 4
+    assert schema[0]["type"] == "radio"
+    await _db2.close()
+    print(f"[PASS] user_request record created with form schema")
+
+    # 85. Request input with empty fields rejected
+    r = json.loads(await server.backlog_request_input(ni_tid, "Why?", []))
+    assert not r["ok"] and "at least one" in r["error"]
+    print(f"[PASS] request_input with empty fields rejected")
+
+    # 86. Request input with invalid field type rejected
+    ni_r2 = json.loads(await server.backlog_submit(sid, "Bad field test", type="task"))
+    ni_tid2 = ni_r2["ticket"]["id"]
+    await server.backlog_update(ni_tid2, status="todo")
+    await server.backlog_update(ni_tid2, status="in_progress")
+    r = json.loads(await server.backlog_request_input(
+        ni_tid2, "Bad", [{"name": "x", "type": "slider", "label": "Amount"}]
+    ))
+    assert not r["ok"] and "Field type" in r["error"]
+    print(f"[PASS] request_input with invalid field type rejected")
+
+    # 87. Request input from closed ticket rejected
+    r = json.loads(await server.backlog_request_input(
+        sm_tid2, "Can I?", [{"name": "x", "type": "text", "label": "Question"}]
+    ))
+    assert not r["ok"] and "Cannot request input" in r["error"]
+    print(f"[PASS] request_input from closed ticket rejected")
+
+    # 88. needs_input -> todo is valid (simulating user response)
+    r = json.loads(await server.backlog_update(ni_tid, status="todo"))
+    assert r["ok"] and r["ticket"]["status"] == "todo"
+    print(f"[PASS] needs_input -> todo transition valid (user responded)")
 
     print("\nALL TESTS PASSED")
 
