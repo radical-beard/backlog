@@ -438,10 +438,14 @@ def api_stats():
         recent_comments = db.execute(
             "SELECT COUNT(*) FROM comments WHERE created_at > datetime('now', '-1 hour')"
         ).fetchone()[0]
+        active_agents = db.execute(
+            "SELECT COUNT(*) FROM tickets WHERE status IN ('in_progress', 'under_review', 'testing')"
+        ).fetchone()[0]
         return jsonify({
             "total_services": total_services, "total_tickets": total_tickets,
             "status_counts": status_counts, "severity_counts": severity_counts,
             "type_counts": type_counts, "recent_comments_1h": recent_comments,
+            "active_agents": active_agents,
         })
     finally:
         db.close()
@@ -462,6 +466,173 @@ def api_nudge():
 @app.route("/api/nudge/status")
 def api_nudge_status():
     return jsonify({**nudge_state, "interval": NUDGE_INTERVAL})
+
+
+# ---------------------------------------------------------------------------
+# Agents API
+# ---------------------------------------------------------------------------
+
+@app.route("/api/agents")
+def api_agents():
+    """Active + recent agent runs. Active = in_progress/under_review/testing. Recent = last 20 done/closed."""
+    db = get_db()
+    try:
+        # Active agents
+        active_rows = db.execute("""
+            SELECT t.*, s.name AS service_name
+            FROM tickets t JOIN services s ON t.service_id = s.id
+            WHERE t.status IN ('in_progress', 'under_review', 'testing')
+            ORDER BY t.updated_at DESC
+        """).fetchall()
+        active = []
+        for r in active_rows:
+            t = dict(r)
+            log_file = Path(LOG_DIR) / f"ticket-{t['id']}.log"
+            t["has_log"] = log_file.exists()
+            t["log_size"] = log_file.stat().st_size if log_file.exists() else 0
+            active.append(t)
+
+        # Recent completed runs (tickets that have log files and are done/closed)
+        recent_rows = db.execute("""
+            SELECT t.*, s.name AS service_name
+            FROM tickets t JOIN services s ON t.service_id = s.id
+            WHERE t.status IN ('done', 'closed')
+            ORDER BY t.updated_at DESC
+            LIMIT 20
+        """).fetchall()
+        recent = []
+        for r in recent_rows:
+            t = dict(r)
+            log_file = Path(LOG_DIR) / f"ticket-{t['id']}.log"
+            t["has_log"] = log_file.exists()
+            t["log_size"] = log_file.stat().st_size if log_file.exists() else 0
+            recent.append(t)
+
+        # Also include tickets waiting for agents (to_review, to_test, todo)
+        queued_rows = db.execute("""
+            SELECT t.*, s.name AS service_name
+            FROM tickets t JOIN services s ON t.service_id = s.id
+            WHERE t.status IN ('todo', 'to_review', 'to_test')
+            ORDER BY
+                CASE t.status WHEN 'to_test' THEN 0 WHEN 'to_review' THEN 1 WHEN 'todo' THEN 2 END,
+                CASE t.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 END,
+                t.created_at ASC
+            LIMIT 20
+        """).fetchall()
+        queued = [dict(r) for r in queued_rows]
+
+        return jsonify({"active": active, "queued": queued, "recent": recent})
+    finally:
+        db.close()
+
+
+@app.route("/api/agents/<int:ticket_id>/events")
+def api_agent_events(ticket_id):
+    """Parse agent log for a ticket. Supports offset for tailing."""
+    offset = request.args.get("offset", 0, type=int)
+    ticket_log = Path(LOG_DIR) / f"ticket-{ticket_id}.log"
+    dispatch_log = Path(LOG_DIR) / f"dispatch-{ticket_id}.log"
+
+    result = {"ticket_id": ticket_id, "events": [], "offset": offset, "new_offset": offset}
+
+    if dispatch_log.exists():
+        result["dispatch"] = dispatch_log.read_text()
+
+    if not ticket_log.exists():
+        return jsonify(result)
+
+    raw = ticket_log.read_text()
+    result["new_offset"] = len(raw)
+    result["total_size"] = len(raw)
+
+    # If client has offset, only parse new content
+    content = raw[offset:] if offset > 0 else raw
+
+    # Try parsing as JSONL (stream-json format)
+    events = _parse_agent_log(content)
+    if events:
+        result["events"] = events
+        result["format"] = "stream-json"
+    else:
+        result["raw"] = content
+        result["format"] = "text"
+
+    # Also parse the full log to build a run history (each "system/init" event starts a new run)
+    if offset == 0:
+        runs = _parse_agent_runs(raw)
+        if runs:
+            result["runs"] = runs
+
+    return jsonify(result)
+
+
+def _parse_agent_runs(raw: str) -> list[dict]:
+    """Split a log into separate agent runs based on system init events."""
+    lines = raw.strip().splitlines()
+    runs = []
+    current_run = None
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if obj.get("type") == "system" and obj.get("subtype") == "init":
+            if current_run:
+                runs.append(current_run)
+            tools = obj.get("tools", [])
+            # Infer role from tools
+            role = "unknown"
+            if "Edit" in tools or "Write" in tools:
+                role = "implementer"
+            elif "Edit" not in tools and "Write" not in tools and any("backlog" in t for t in tools):
+                role = "reviewer"
+            current_run = {
+                "role": role,
+                "session_id": obj.get("session_id", ""),
+                "model": obj.get("model", ""),
+                "started": None,
+                "events": [],
+                "result": None,
+            }
+        if current_run is None:
+            continue
+        evt_type = obj.get("type", "")
+        if evt_type == "assistant":
+            msg = obj.get("message", {})
+            for block in msg.get("content", []):
+                if block.get("type") == "text" and block.get("text", "").strip():
+                    current_run["events"].append({"type": "text", "text": block["text"]})
+                elif block.get("type") == "tool_use":
+                    evt = {"type": "tool_use", "tool": block.get("name", "")}
+                    inp = block.get("input", {})
+                    if "file_path" in inp:
+                        evt["detail"] = inp["file_path"]
+                    elif "command" in inp:
+                        evt["detail"] = inp["command"][:200]
+                    elif "pattern" in inp:
+                        evt["detail"] = inp["pattern"]
+                    elif "query" in inp:
+                        evt["detail"] = inp["query"][:200]
+                    elif "description" in inp:
+                        evt["detail"] = inp["description"][:200]
+                    else:
+                        keys = list(inp.keys())[:4]
+                        evt["detail"] = ", ".join(f"{k}={str(inp[k])[:50]}" for k in keys) if keys else ""
+                    current_run["events"].append(evt)
+        elif evt_type == "result":
+            current_run["result"] = {
+                "text": (obj.get("result") or "")[:500],
+                "cost": obj.get("total_cost_usd"),
+                "turns": obj.get("num_turns"),
+                "duration_ms": obj.get("duration_ms"),
+                "stop_reason": obj.get("stop_reason", ""),
+            }
+    if current_run:
+        runs.append(current_run)
+    return runs
 
 
 @app.route("/api/tickets/needs_input")
@@ -560,6 +731,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Backlog</title>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <style>
 :root {
   --bg: #0d1117; --surface: #161b22; --surface2: #1c2129; --border: #30363d;
@@ -904,6 +1076,59 @@ body {
 }
 .ni-submit:hover { opacity: 0.85; }
 .ni-submit:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Agents page */
+.agent-section { margin: 16px 24px; }
+.agent-section h3 { font-size: 12px; font-weight: 600; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; }
+.agent-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  margin-bottom: 8px; cursor: pointer; transition: border-color 0.15s;
+}
+.agent-card:hover { border-color: var(--accent); }
+.agent-card-header { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; gap: 12px; }
+.agent-card-header .agent-id { font-size: 12px; color: var(--text-faint); min-width: 40px; }
+.agent-card-header .agent-title { flex: 1; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-card-header .agent-meta { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+.agent-card-header .agent-role { font-size: 11px; padding: 2px 8px; border-radius: 10px; font-weight: 500; }
+.agent-card-header .agent-role.implementer { background: var(--accent); color: #fff; }
+.agent-card-header .agent-role.reviewer { background: var(--purple); color: #fff; }
+.agent-card-header .agent-role.tester { background: var(--yellow); color: #000; }
+.agent-card-preview { padding: 0 14px 10px 14px; font-size: 12px; color: var(--text-dim); max-height: 60px; overflow: hidden; }
+.agent-pulse { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); margin-right: 6px; animation: pulse 2s ease-in-out infinite; }
+
+.agent-detail-overlay {
+  position: fixed; top: 0; left: var(--nav-w); right: 0; bottom: 0;
+  background: var(--bg); z-index: 200; overflow-y: auto;
+}
+.agent-detail-panel { max-width: 900px; margin: 0 auto; }
+.agent-detail-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 24px; border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; background: var(--bg); z-index: 201;
+}
+.agent-detail-header h2 { font-size: 15px; font-weight: 600; }
+.agent-detail-body { padding: 16px 24px; }
+.agent-run { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 12px; overflow: hidden; }
+.agent-run-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 14px; background: var(--surface); cursor: pointer; gap: 12px;
+}
+.agent-run-header:hover { background: var(--surface2); }
+.agent-run-role { font-size: 11px; padding: 2px 8px; border-radius: 10px; font-weight: 500; }
+.agent-run-meta { font-size: 12px; color: var(--text-faint); }
+.agent-run-body { display: none; }
+.agent-run-body.open { display: block; }
+
+/* Markdown rendered content */
+.md-body { font-size: 13px; line-height: 1.6; color: var(--text); }
+.md-body h1,.md-body h2,.md-body h3 { font-size: 14px; font-weight: 600; margin: 12px 0 6px; color: var(--text); }
+.md-body p { margin: 6px 0; }
+.md-body code { background: var(--surface2); padding: 1px 4px; border-radius: 3px; font-size: 12px; }
+.md-body pre { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow-x: auto; }
+.md-body pre code { background: none; padding: 0; }
+.md-body ul,.md-body ol { padding-left: 20px; margin: 6px 0; }
+.md-body li { margin: 2px 0; }
+.md-body blockquote { border-left: 3px solid var(--accent); padding-left: 12px; color: var(--text-dim); margin: 8px 0; }
 </style>
 </head>
 <body>
@@ -926,6 +1151,11 @@ body {
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="12" y1="8" x2="12" y2="12"/><circle cx="12" cy="15" r="0.5" fill="currentColor"/></svg>
     <span class="nav-badge" id="nav-badge" style="display:none">0</span>
     <span class="nav-label">Needs Input</span>
+  </button>
+  <button class="nav-btn" data-page="agents" onclick="go('agents')">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a4 4 0 0 1 4 4v2a4 4 0 0 1-8 0V6a4 4 0 0 1 4-4z"/><path d="M6 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/><circle cx="19" cy="8" r="2" fill="var(--green)" stroke="none"/></svg>
+    <span class="nav-badge" id="nav-badge-agents" style="display:none">0</span>
+    <span class="nav-label">Agents</span>
   </button>
   <button class="nav-btn" data-page="services" onclick="go('services')">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><circle cx="6" cy="6" r="1" fill="currentColor"/><circle cx="6" cy="18" r="1" fill="currentColor"/></svg>
@@ -1001,6 +1231,29 @@ body {
     </div>
     <div id="needs-input-list"></div>
   </div>
+
+  <!-- ===== Agents page ===== -->
+  <div id="page-agents" class="page">
+    <div class="header">
+      <h1>Agents</h1>
+      <div class="header-right">
+        <span><span class="stat-val" id="h-agents-active">0</span> running</span>
+        <span style="font-size:11px;color:var(--text-faint)" id="h-agents-queued">0 queued</span>
+      </div>
+    </div>
+    <div id="agents-content"></div>
+  </div>
+
+  <!-- Agent detail panel (overlay within agents page) -->
+  <div class="agent-detail-overlay" id="agent-detail-overlay" style="display:none">
+    <div class="agent-detail-panel">
+      <div class="agent-detail-header">
+        <h2 id="agent-detail-title">Agent</h2>
+        <button class="modal-close" onclick="closeAgentDetail()">&times;</button>
+      </div>
+      <div class="agent-detail-body" id="agent-detail-body"></div>
+    </div>
+  </div>
 </div>
 
 <!-- Modal -->
@@ -1047,7 +1300,7 @@ function renderAgentEvents(events) {
   let html = '<div class="modal-section"><h3>Agent Activity</h3><div class="agent-timeline">';
   for (const e of events) {
     if (e.type === "text") {
-      html += `<div class="at-text">${esc(e.text)}</div>`;
+      html += `<div class="at-text md-body">${md(e.text)}</div>`;
     } else if (e.type === "tool_use") {
       const icon = {Read:"\u{1F4C4}",Edit:"\u{270F}\u{FE0F}",Write:"\u{1F4DD}",Bash:"\u{1F4BB}",Grep:"\u{1F50D}",Glob:"\u{1F4C2}",Agent:"\u{1F916}"}[e.tool]||"\u{1F527}";
       html += `<div class="at-tool"><span class="at-icon">${icon}</span><span class="at-tool-name">${esc(e.tool)}</span>${e.detail?`<span class="at-tool-detail">${esc(e.detail)}</span>`:""}</div>`;
@@ -1131,6 +1384,11 @@ function renderStats(data) {
   for (const [k,v] of Object.entries(data.type_counts||{})) chips+=`<div class="stat-chip"><span class="dot" style="background:${typC[k]||"var(--text-faint)"}"></span>${v} ${k}</div>`;
   if (data.recent_comments_1h) chips+=`<div class="stat-chip"><span class="dot" style="background:var(--green)"></span>${data.recent_comments_1h} comments (1h)</div>`;
   bar.innerHTML = chips;
+  // Update agents badge from stats (runs on every poll regardless of page)
+  const agBadge = document.getElementById("nav-badge-agents");
+  const ac = data.active_agents || 0;
+  if (ac > 0) { agBadge.style.display = "flex"; agBadge.textContent = ac; }
+  else { agBadge.style.display = "none"; }
 }
 
 /* ---- Render: Open tickets ---- */
@@ -1424,7 +1682,7 @@ async function openTicket(id) {
     html+=`<div class="detail-card"><span class="detail-label">${esc(l)}</span><span class="detail-val">${val}</span></div>`;
   }
   html+='</div></div>';
-  if (ticket.body) html+=`<div class="modal-section"><div class="body-full">${esc(ticket.body)}</div></div>`;
+  if (ticket.body) html+=`<div class="modal-section"><div class="body-full md-body">${md(ticket.body)}</div></div>`;
 
   if (logRes.dispatch) html+=`<div class="modal-section"><h3>Dispatch Log</h3><div class="log-block">${colorizeLog(esc(logRes.dispatch))}</div></div>`;
   if (logRes.agent_events) html+=renderAgentEvents(logRes.agent_events);
@@ -1433,14 +1691,253 @@ async function openTicket(id) {
   const comments = commRes.comments||[];
   if (comments.length) {
     html+=`<div class="modal-section"><h3>Comments (${comments.length})</h3>`;
-    for (const c of comments) html+=`<div class="comment-item"><span class="comment-author">${esc(c.author||"anon")}</span><span class="comment-time">${relTime(c.created_at)}</span><div class="comment-body">${esc(c.body)}</div></div>`;
+    for (const c of comments) html+=`<div class="comment-item"><span class="comment-author">${esc(c.author||"anon")}</span><span class="comment-time">${relTime(c.created_at)}</span><div class="comment-body md-body">${md(c.body)}</div></div>`;
     html+='</div>';
   }
   body.innerHTML = html;
 }
 
 function closeModal() { document.getElementById("modal-overlay").classList.remove("open"); }
-document.addEventListener("keydown", e => { if (e.key==="Escape") closeModal(); });
+document.addEventListener("keydown", e => { if (e.key==="Escape") { closeModal(); closeAgentDetail(); } });
+
+/* ---- Markdown helper ---- */
+function md(text) {
+  if (!text) return "";
+  try { return typeof marked !== "undefined" ? marked.parse(text) : esc(text); }
+  catch(e) { return esc(text); }
+}
+
+/* ---- Render: Agents ---- */
+let agentTailInterval = null;
+let agentTailOffset = 0;
+let agentTailTicketId = null;
+
+function renderAgents(data) {
+  document.getElementById("h-agents-active").textContent = data.active.length;
+  document.getElementById("h-agents-queued").textContent = data.queued.length + " queued";
+  // Update nav badge
+  const badge = document.getElementById("nav-badge-agents");
+  if (data.active.length > 0) { badge.style.display = "flex"; badge.textContent = data.active.length; }
+  else { badge.style.display = "none"; }
+
+  const el = document.getElementById("agents-content");
+  let html = "";
+
+  // Active agents
+  if (data.active.length) {
+    html += '<div class="agent-section"><h3>Running</h3>';
+    for (const t of data.active) {
+      const roleMap = {in_progress:"implementer",under_review:"reviewer",testing:"tester"};
+      const role = roleMap[t.status] || t.status;
+      html += `<div class="agent-card" onclick="openAgentDetail(${t.id})">
+        <div class="agent-card-header">
+          <span class="agent-id"><span class="agent-pulse"></span>#${t.id}</span>
+          <span class="agent-title">${esc(t.title)}</span>
+          <span class="agent-meta">
+            <span class="badge badge-${t.severity}">${t.severity}</span>
+            <span class="agent-role ${role}">${role}</span>
+            <span style="font-size:11px;color:var(--text-faint)">${esc(t.service_name)}</span>
+          </span>
+        </div>
+        ${t.log_size ? `<div class="agent-card-preview">${(t.log_size/1024).toFixed(1)}KB log</div>` : ""}
+      </div>`;
+    }
+    html += "</div>";
+  }
+
+  // Queued
+  if (data.queued.length) {
+    html += '<div class="agent-section"><h3>Queued</h3>';
+    for (const t of data.queued) {
+      html += `<div class="agent-card" onclick="openAgentDetail(${t.id})" style="opacity:0.7">
+        <div class="agent-card-header">
+          <span class="agent-id">#${t.id}</span>
+          <span class="agent-title">${esc(t.title)}</span>
+          <span class="agent-meta">
+            <span class="badge badge-${t.status}">${t.status}</span>
+            <span class="badge badge-${t.severity}">${t.severity}</span>
+            <span style="font-size:11px;color:var(--text-faint)">${esc(t.service_name)}</span>
+          </span>
+        </div>
+      </div>`;
+    }
+    html += "</div>";
+  }
+
+  // Recent
+  if (data.recent.length) {
+    html += '<div class="agent-section"><h3>Recent</h3>';
+    for (const t of data.recent) {
+      html += `<div class="agent-card" onclick="openAgentDetail(${t.id})">
+        <div class="agent-card-header">
+          <span class="agent-id">#${t.id}</span>
+          <span class="agent-title">${esc(t.title)}</span>
+          <span class="agent-meta">
+            <span class="badge badge-${t.status}">${t.status}</span>
+            <span class="badge badge-${t.severity}">${t.severity}</span>
+            <span style="font-size:11px;color:var(--text-faint)">${esc(t.service_name)} &middot; ${relTime(t.updated_at)}</span>
+          </span>
+        </div>
+        ${t.has_log ? `<div class="agent-card-preview">${(t.log_size/1024).toFixed(1)}KB log</div>` : ""}
+      </div>`;
+    }
+    html += "</div>";
+  }
+
+  if (!data.active.length && !data.queued.length && !data.recent.length) {
+    html = '<div class="empty">No agent activity yet</div>';
+  }
+  el.innerHTML = html;
+}
+
+async function openAgentDetail(ticketId) {
+  const overlay = document.getElementById("agent-detail-overlay");
+  const title = document.getElementById("agent-detail-title");
+  const body = document.getElementById("agent-detail-body");
+  overlay.style.display = "block";
+  title.textContent = `Agent — Ticket #${ticketId}`;
+  body.innerHTML = '<div style="padding:20px;color:var(--text-faint)">Loading...</div>';
+
+  // Stop any existing tail
+  if (agentTailInterval) { clearInterval(agentTailInterval); agentTailInterval = null; }
+  agentTailTicketId = ticketId;
+  agentTailOffset = 0;
+
+  try {
+    const res = await fetch(`/api/agents/${ticketId}/events`).then(r => r.json());
+    agentTailOffset = res.new_offset || 0;
+    renderAgentDetail(res, body);
+
+    // Start live tailing if this ticket is active
+    agentTailInterval = setInterval(async () => {
+      try {
+        const tail = await fetch(`/api/agents/${agentTailTicketId}/events?offset=${agentTailOffset}`).then(r => r.json());
+        if (tail.new_offset > agentTailOffset) {
+          agentTailOffset = tail.new_offset;
+          appendAgentEvents(tail.events, body);
+        }
+      } catch(e) {}
+    }, 2000);
+  } catch(e) {
+    body.innerHTML = '<div style="padding:20px;color:var(--red)">Failed to load agent data</div>';
+  }
+}
+
+function renderAgentDetail(res, body) {
+  let html = "";
+
+  // Dispatch log
+  if (res.dispatch) {
+    html += `<div class="agent-run" style="margin-bottom:16px">
+      <div class="agent-run-header" onclick="this.nextElementSibling.classList.toggle('open')">
+        <span><span class="agent-run-role" style="background:var(--surface2);color:var(--text)">dispatch</span> Pipeline orchestrator</span>
+        <span class="agent-run-meta">&#9660;</span>
+      </div>
+      <div class="agent-run-body"><div style="padding:12px"><div class="log-block">${colorizeLog(esc(res.dispatch))}</div></div></div>
+    </div>`;
+  }
+
+  // Runs (full history)
+  if (res.runs && res.runs.length) {
+    for (let i = 0; i < res.runs.length; i++) {
+      const run = res.runs[i];
+      const isLast = i === res.runs.length - 1;
+      const roleCls = run.role || "unknown";
+      const meta = [];
+      if (run.result) {
+        if (run.result.duration_ms) meta.push((run.result.duration_ms/1000).toFixed(1) + "s");
+        if (run.result.cost) meta.push("$" + run.result.cost.toFixed(2));
+        if (run.result.turns) meta.push(run.result.turns + " turns");
+        if (run.result.stop_reason) meta.push(run.result.stop_reason);
+      }
+      html += `<div class="agent-run">
+        <div class="agent-run-header" onclick="this.nextElementSibling.classList.toggle('open')">
+          <span><span class="agent-run-role ${roleCls}">${esc(run.role)}</span> Run ${i+1}${run.model ? " &middot; " + esc(run.model) : ""}</span>
+          <span class="agent-run-meta">${meta.join(" &middot; ")} &#9660;</span>
+        </div>
+        <div class="agent-run-body${isLast ? " open" : ""}">
+          <div style="padding:12px" id="agent-run-events-${i}">
+            ${renderRunEvents(run.events)}
+            ${run.result ? renderRunResult(run.result) : '<div style="color:var(--green);font-size:12px;padding:8px">&#9679; Running...</div>'}
+          </div>
+        </div>
+      </div>`;
+    }
+  } else if (res.events && res.events.length) {
+    // No runs parsed, show flat events
+    html += '<div class="agent-run"><div class="agent-run-header" onclick="this.nextElementSibling.classList.toggle(\'open\')"><span>Agent Activity</span><span class="agent-run-meta">&#9660;</span></div>';
+    html += `<div class="agent-run-body open"><div style="padding:12px" id="agent-events-flat">${renderRunEvents(res.events)}</div></div></div>`;
+  } else if (res.raw) {
+    // Plain text log
+    html += `<div class="log-block">${colorizeLog(esc(res.raw))}</div>`;
+  } else {
+    html += '<div class="empty">No agent output yet. Waiting for agent to start...</div>';
+  }
+
+  body.innerHTML = html;
+}
+
+function renderRunEvents(events) {
+  if (!events || !events.length) return "";
+  let html = '<div class="agent-timeline">';
+  for (const e of events) {
+    if (e.type === "text") {
+      html += `<div class="at-text md-body">${md(e.text)}</div>`;
+    } else if (e.type === "tool_use") {
+      const icon = {Read:"\u{1F4C4}",Edit:"\u{270F}\u{FE0F}",Write:"\u{1F4DD}",Bash:"\u{1F4BB}",Grep:"\u{1F50D}",Glob:"\u{1F4C2}",Agent:"\u{1F916}"}[e.tool]||"\u{1F527}";
+      html += `<div class="at-tool"><span class="at-icon">${icon}</span><span class="at-tool-name">${esc(e.tool)}</span>${e.detail?`<span class="at-tool-detail">${esc(e.detail)}</span>`:""}</div>`;
+    } else if (e.type === "tool_result") {
+      html += `<div class="at-result ${e.ok?"at-ok":"at-err"}">${e.ok?"\u2713":"\u2717"}</div>`;
+    }
+  }
+  html += "</div>";
+  return html;
+}
+
+function renderRunResult(result) {
+  const meta = [];
+  if (result.duration_ms) meta.push((result.duration_ms/1000).toFixed(1) + "s");
+  if (result.cost) meta.push("$" + result.cost.toFixed(2));
+  if (result.turns) meta.push(result.turns + " turns");
+  if (result.stop_reason) meta.push(result.stop_reason);
+  let html = `<div class="at-final"><div class="at-final-meta">${esc(meta.join(" \u00B7 "))}</div>`;
+  if (result.text) html += `<div class="at-final-text md-body">${md(result.text)}</div>`;
+  html += "</div>";
+  return html;
+}
+
+function appendAgentEvents(events, body) {
+  if (!events || !events.length) return;
+  // Find the last open run-body events container, or flat container
+  let container = body.querySelector(".agent-run-body.open .agent-timeline:last-child");
+  if (!container) {
+    container = body.querySelector("#agent-events-flat .agent-timeline");
+  }
+  if (!container) {
+    // Create a new timeline section
+    const wrapper = document.createElement("div");
+    wrapper.className = "agent-run";
+    wrapper.innerHTML = '<div class="agent-run-body open"><div style="padding:12px"><div class="agent-timeline" id="agent-tail-timeline"></div></div></div>';
+    body.appendChild(wrapper);
+    container = wrapper.querySelector(".agent-timeline");
+  }
+  const fragment = document.createElement("div");
+  fragment.innerHTML = renderRunEvents(events);
+  const timeline = fragment.querySelector(".agent-timeline");
+  if (timeline) {
+    while (timeline.firstChild) container.appendChild(timeline.firstChild);
+  }
+  // Auto-scroll to bottom
+  const overlay = document.getElementById("agent-detail-overlay");
+  overlay.scrollTop = overlay.scrollHeight;
+}
+
+function closeAgentDetail() {
+  document.getElementById("agent-detail-overlay").style.display = "none";
+  if (agentTailInterval) { clearInterval(agentTailInterval); agentTailInterval = null; }
+  agentTailTicketId = null;
+  agentTailOffset = 0;
+}
 
 /* ---- Polling ---- */
 async function poll() {
@@ -1462,6 +1959,8 @@ async function poll() {
       fetches.push(fetch("/api/services").then(r=>r.json()));
     } else if (page === "needs_input") {
       fetches.push(fetch("/api/tickets/needs_input").then(r=>r.json()));
+    } else if (page === "agents") {
+      fetches.push(fetch("/api/agents").then(r=>r.json()));
     }
     const results = await Promise.all(fetches);
     renderStats(results[0]);
@@ -1476,6 +1975,7 @@ async function poll() {
     else if (page === "closed") { renderClosed(results[2]); }
     else if (page === "services") { renderServices(results[2]); }
     else if (page === "needs_input") { renderNeedsInput(results[2]); }
+    else if (page === "agents") { renderAgents(results[2]); }
     lastUpdate = new Date();
     document.getElementById("h-ago").textContent = "just now";
   } catch(e) {
