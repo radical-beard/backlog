@@ -63,7 +63,7 @@ mcp = FastMCP("backlog")
 
 VALID_TYPES = ("bug", "feature", "task", "improvement", "question", "triage")
 VALID_SEVERITIES = ("low", "medium", "high", "critical")
-VALID_STATUSES = ("open", "todo", "in_progress", "to_review", "under_review", "to_test", "testing", "done", "closed", "needs_input")
+VALID_STATUSES = ("open", "todo", "in_progress", "to_review", "under_review", "to_test", "testing", "to_audit", "auditing", "done", "closed", "needs_input")
 VALID_REQUESTERS = ("user", "service", "qa")
 
 ACTIVE_TTL = timedelta(minutes=15)
@@ -72,6 +72,7 @@ ACTIVE_STATUS_REVERT = {
     "in_progress":  "todo",
     "under_review": "to_review",
     "testing":      "to_test",
+    "auditing":     "to_audit",
 }
 
 # Enforce the pipeline state machine — only these transitions are allowed.
@@ -85,7 +86,9 @@ VALID_TRANSITIONS = {
     "to_review":    ("under_review", "needs_input"),
     "under_review": ("to_test", "todo", "needs_input"),
     "to_test":      ("testing", "needs_input"),
-    "testing":      ("done", "todo", "needs_input"),
+    "testing":      ("done", "to_audit", "todo", "needs_input"),
+    "to_audit":     ("auditing", "needs_input"),
+    "auditing":     ("done", "todo", "needs_input"),
     "done":         ("closed",),
     "closed":       (),
     "needs_input":  ("todo",),

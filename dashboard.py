@@ -33,13 +33,14 @@ LOG_DIR = os.path.join(DATA_DIR, "logs")
 
 PIPELINE_STAGES = [
     "open", "todo", "in_progress", "to_review",
-    "under_review", "to_test", "testing", "done", "closed",
+    "under_review", "to_test", "testing", "to_audit", "auditing", "done", "closed",
 ]
-ACTIVE_STAGES = ("in_progress", "to_review", "under_review", "to_test", "testing")
+ACTIVE_STAGES = ("in_progress", "to_review", "under_review", "to_test", "testing", "to_audit", "auditing")
 ACTIVE_STATUS_REVERT = {
     "in_progress": "todo",
     "under_review": "to_review",
     "testing": "to_test",
+    "auditing": "to_audit",
 }
 ACTIVE_TTL = timedelta(minutes=15)
 NUDGE_INTERVAL = 300  # 5 minutes
@@ -102,7 +103,7 @@ def _do_nudge():
             # Count currently active tickets (agents running) for this service
             active_count = db.execute("""
                 SELECT COUNT(*) FROM tickets
-                WHERE service_id = ? AND status IN ('in_progress', 'under_review', 'testing')
+                WHERE service_id = ? AND status IN ('in_progress', 'under_review', 'testing', 'auditing')
             """, (svc["id"],)).fetchone()[0]
             if active_count >= max_conc:
                 results.append({"service": svc["name"], "skipped": True,
@@ -112,12 +113,12 @@ def _do_nudge():
             slots = max_conc - active_count
             rows = db.execute("""
                 SELECT t.id, t.title, t.severity, t.status FROM tickets t
-                WHERE t.service_id = ? AND t.status IN ('todo', 'to_review', 'to_test')
+                WHERE t.service_id = ? AND t.status IN ('todo', 'to_review', 'to_test', 'to_audit')
                     AND (t.blocked_by = 0
                     OR EXISTS (SELECT 1 FROM tickets b WHERE b.id = t.blocked_by AND b.status IN ('done','closed')))
                 ORDER BY
-                    CASE t.status WHEN 'to_test' THEN 0 WHEN 'to_review' THEN 1
-                    WHEN 'todo' THEN 2 END,
+                    CASE t.status WHEN 'to_audit' THEN 0 WHEN 'to_test' THEN 1 WHEN 'to_review' THEN 2
+                    WHEN 'todo' THEN 3 END,
                     CASE t.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1
                     WHEN 'medium' THEN 2 WHEN 'low' THEN 3 END,
                     t.created_at ASC
@@ -439,7 +440,7 @@ def api_stats():
             "SELECT COUNT(*) FROM comments WHERE created_at > datetime('now', '-1 hour')"
         ).fetchone()[0]
         active_agents = db.execute(
-            "SELECT COUNT(*) FROM tickets WHERE status IN ('in_progress', 'under_review', 'testing')"
+            "SELECT COUNT(*) FROM tickets WHERE status IN ('in_progress', 'under_review', 'testing', 'auditing')"
         ).fetchone()[0]
         return jsonify({
             "total_services": total_services, "total_tickets": total_tickets,
@@ -474,14 +475,14 @@ def api_nudge_status():
 
 @app.route("/api/agents")
 def api_agents():
-    """Active + recent agent runs. Active = in_progress/under_review/testing. Recent = last 20 done/closed."""
+    """Active + recent agent runs. Active = in_progress/under_review/testing/auditing. Recent = last 20 done/closed."""
     db = get_db()
     try:
         # Active agents
         active_rows = db.execute("""
             SELECT t.*, s.name AS service_name
             FROM tickets t JOIN services s ON t.service_id = s.id
-            WHERE t.status IN ('in_progress', 'under_review', 'testing')
+            WHERE t.status IN ('in_progress', 'under_review', 'testing', 'auditing')
             ORDER BY t.updated_at DESC
         """).fetchall()
         active = []
@@ -512,9 +513,9 @@ def api_agents():
         queued_rows = db.execute("""
             SELECT t.*, s.name AS service_name
             FROM tickets t JOIN services s ON t.service_id = s.id
-            WHERE t.status IN ('todo', 'to_review', 'to_test')
+            WHERE t.status IN ('todo', 'to_review', 'to_test', 'to_audit')
             ORDER BY
-                CASE t.status WHEN 'to_test' THEN 0 WHEN 'to_review' THEN 1 WHEN 'todo' THEN 2 END,
+                CASE t.status WHEN 'to_audit' THEN 0 WHEN 'to_test' THEN 1 WHEN 'to_review' THEN 2 WHEN 'todo' THEN 3 END,
                 CASE t.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 END,
                 t.created_at ASC
             LIMIT 20
@@ -1093,6 +1094,7 @@ body {
 .agent-card-header .agent-role.implementer { background: var(--accent); color: #fff; }
 .agent-card-header .agent-role.reviewer { background: var(--purple); color: #fff; }
 .agent-card-header .agent-role.tester { background: var(--yellow); color: #000; }
+.agent-card-header .agent-role.auditor { background: var(--red); color: #fff; }
 .agent-card-preview { padding: 0 14px 10px 14px; font-size: 12px; color: var(--text-dim); max-height: 60px; overflow: hidden; }
 .agent-pulse { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); margin-right: 6px; animation: pulse 2s ease-in-out infinite; }
 
@@ -1115,6 +1117,10 @@ body {
 }
 .agent-run-header:hover { background: var(--surface2); }
 .agent-run-role { font-size: 11px; padding: 2px 8px; border-radius: 10px; font-weight: 500; }
+.agent-run-role.implementer { background: var(--accent); color: #fff; }
+.agent-run-role.reviewer { background: var(--purple); color: #fff; }
+.agent-run-role.tester { background: var(--yellow); color: #000; }
+.agent-run-role.auditor { background: var(--red); color: #fff; }
 .agent-run-meta { font-size: 12px; color: var(--text-faint); }
 .agent-run-body { display: none; }
 .agent-run-body.open { display: block; }
@@ -1269,12 +1275,13 @@ body {
 
 <script>
 /* ---- Constants ---- */
-const STAGES = ["todo","in_progress","to_review","under_review","to_test","testing"];
+const STAGES = ["todo","in_progress","to_review","under_review","to_test","testing","to_audit","auditing"];
 const STAGE_LABELS = {
   todo:"Todo", in_progress:"In Progress", to_review:"To Review",
   under_review:"Under Review", to_test:"To Test", testing:"Testing",
+  to_audit:"To Audit", auditing:"Auditing",
 };
-const ACTIVE_SET = new Set(["in_progress","under_review","testing"]);
+const ACTIVE_SET = new Set(["in_progress","under_review","testing","auditing"]);
 const POLL_MS = 3000;
 let lastUpdate = null;
 let allTicketsCache = {};
@@ -1727,7 +1734,7 @@ function renderAgents(data) {
   if (data.active.length) {
     html += '<div class="agent-section"><h3>Running</h3>';
     for (const t of data.active) {
-      const roleMap = {in_progress:"implementer",under_review:"reviewer",testing:"tester"};
+      const roleMap = {in_progress:"implementer",under_review:"reviewer",testing:"tester",auditing:"auditor"};
       const role = roleMap[t.status] || t.status;
       html += `<div class="agent-card" onclick="openAgentDetail(${t.id})">
         <div class="agent-card-header">

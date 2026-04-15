@@ -838,6 +838,98 @@ async def main():
     assert r["ok"] and r["ticket"]["status"] == "todo"
     print(f"[PASS] needs_input -> todo transition valid (user responded)")
 
+    # --- Audit pipeline states ---
+
+    # 89. Full pipeline with audit: testing -> to_audit is valid
+    audit_r = json.loads(await server.backlog_submit(sid, "Audit pipeline test", type="task"))
+    audit_tid = audit_r["ticket"]["id"]
+    await server.backlog_update(audit_tid, status="todo")
+    await server.backlog_update(audit_tid, status="in_progress")
+    await server.backlog_update(audit_tid, status="to_review")
+    await server.backlog_update(audit_tid, status="under_review")
+    await server.backlog_update(audit_tid, status="to_test")
+    await server.backlog_update(audit_tid, status="testing")
+    r = json.loads(await server.backlog_update(audit_tid, status="to_audit"))
+    assert r["ok"] and r["ticket"]["status"] == "to_audit"
+    print(f"[PASS] testing -> to_audit transition valid")
+
+    # 90. to_audit -> auditing is valid
+    r = json.loads(await server.backlog_update(audit_tid, status="auditing"))
+    assert r["ok"] and r["ticket"]["status"] == "auditing"
+    print(f"[PASS] to_audit -> auditing transition valid")
+
+    # 91. auditing -> done is valid (audit passed)
+    r = json.loads(await server.backlog_update(audit_tid, status="done"))
+    assert r["ok"] and r["ticket"]["status"] == "done"
+    print(f"[PASS] auditing -> done transition valid (audit passed)")
+
+    # 92. auditing -> todo is valid (audit rejected)
+    audit_r2 = json.loads(await server.backlog_submit(sid, "Audit reject test", type="task"))
+    audit_tid2 = audit_r2["ticket"]["id"]
+    await server.backlog_update(audit_tid2, status="todo")
+    await server.backlog_update(audit_tid2, status="in_progress")
+    await server.backlog_update(audit_tid2, status="to_review")
+    await server.backlog_update(audit_tid2, status="under_review")
+    await server.backlog_update(audit_tid2, status="to_test")
+    await server.backlog_update(audit_tid2, status="testing")
+    await server.backlog_update(audit_tid2, status="to_audit")
+    await server.backlog_update(audit_tid2, status="auditing")
+    r = json.loads(await server.backlog_update(audit_tid2, status="todo"))
+    assert r["ok"] and r["ticket"]["status"] == "todo"
+    print(f"[PASS] auditing -> todo transition valid (audit rejected)")
+
+    # 93. testing -> done still valid (no-audit path)
+    audit_r3 = json.loads(await server.backlog_submit(sid, "No audit path test", type="task"))
+    audit_tid3 = audit_r3["ticket"]["id"]
+    await server.backlog_update(audit_tid3, status="todo")
+    await server.backlog_update(audit_tid3, status="in_progress")
+    await server.backlog_update(audit_tid3, status="to_review")
+    await server.backlog_update(audit_tid3, status="under_review")
+    await server.backlog_update(audit_tid3, status="to_test")
+    await server.backlog_update(audit_tid3, status="testing")
+    r = json.loads(await server.backlog_update(audit_tid3, status="done"))
+    assert r["ok"] and r["ticket"]["status"] == "done"
+    print(f"[PASS] testing -> done transition valid (no-audit path)")
+
+    # 94. Invalid: to_audit -> done (must go through auditing)
+    audit_r4 = json.loads(await server.backlog_submit(sid, "Skip audit test", type="task"))
+    audit_tid4 = audit_r4["ticket"]["id"]
+    await server.backlog_update(audit_tid4, status="todo", force=True)
+    await server.backlog_update(audit_tid4, status="to_audit", force=True)
+    r = json.loads(await server.backlog_update(audit_tid4, status="done"))
+    assert not r["ok"] and "Invalid transition" in r["error"]
+    print(f"[PASS] state machine rejects to_audit -> done (must go through auditing)")
+
+    # 95. auditing -> needs_input is valid
+    await server.backlog_update(audit_tid4, status="auditing")
+    r = json.loads(await server.backlog_request_input(
+        audit_tid4, "Need clarification on a rule",
+        [{"name": "clarify", "type": "textarea", "label": "Please clarify"}]
+    ))
+    assert r["ok"]
+    print(f"[PASS] auditing -> needs_input transition valid")
+
+    # 96. TTL revert for auditing -> to_audit
+    audit_ttl_r = json.loads(await server.backlog_submit(sid, "Audit TTL test", type="task"))
+    audit_ttl_tid = audit_ttl_r["ticket"]["id"]
+    await server.backlog_update(audit_ttl_tid, status="to_audit", force=True)
+    await server.backlog_update(audit_ttl_tid, status="auditing")
+    # Manually set in_progress_since to the past to trigger TTL
+    _db3 = await _aiosqlite2.connect(server.DB_PATH)
+    past = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+    await _db3.execute("UPDATE tickets SET in_progress_since = ? WHERE id = ?", (past, audit_ttl_tid))
+    await _db3.commit()
+    await _db3.close()
+    # Trigger TTL check via get_db
+    db = await server.get_db()
+    try:
+        cursor = await db.execute("SELECT status FROM tickets WHERE id = ?", (audit_ttl_tid,))
+        row = await cursor.fetchone()
+        assert row["status"] == "to_audit", f"Expected to_audit, got {row['status']}"
+    finally:
+        await db.close()
+    print(f"[PASS] auditing TTL reverts to to_audit")
+
     print("\nALL TESTS PASSED")
 
 

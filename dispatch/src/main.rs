@@ -178,6 +178,7 @@ enum Role {
     Implementer,
     Reviewer,
     Tester,
+    Auditor,
 }
 
 impl Role {
@@ -186,6 +187,7 @@ impl Role {
             Role::Implementer => "implementer",
             Role::Reviewer => "reviewer",
             Role::Tester => "tester",
+            Role::Auditor => "auditor",
         }
     }
 
@@ -193,8 +195,8 @@ impl Role {
     fn allowed_tools(&self) -> String {
         let base = match self {
             Role::Implementer => format!("Edit,Write,Read,Bash,Glob,Grep,WebFetch,WebSearch"),
-            // Reviewers/testers: read-only file tools + restricted Bash patterns
-            Role::Reviewer | Role::Tester => {
+            // Reviewers/testers/auditors: read-only file tools + restricted Bash patterns
+            Role::Reviewer | Role::Tester | Role::Auditor => {
                 format!("Read,Glob,Grep,WebFetch,WebSearch,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(npm test:*),Bash(npx:*),Bash(cargo test:*),Bash(pytest:*),Bash(python -m pytest:*),Bash(python -m unittest:*),Bash(uv run:*),Bash(make test:*),Bash(go test:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(wc:*),Bash(ls:*),Bash(find:*)")
             }
         };
@@ -203,13 +205,105 @@ impl Role {
     }
 }
 
-fn build_prompt(role: &Role, ticket: &Ticket, service: &Service, comments: &[Comment]) -> String {
+/// Look for an audit.md file in the service's repo. Checks:
+///   .claude/commands/audit.md
+///   docs/rules/audit.md
+/// Returns the file contents if found, None otherwise.
+fn find_audit_prompt(workdir: &str) -> Option<String> {
+    let base = PathBuf::from(workdir);
+    let candidates = [
+        base.join(".claude/commands/audit.md"),
+        base.join("docs/rules/audit.md"),
+    ];
+    for path in &candidates {
+        if path.is_file() {
+            if let Ok(content) = fs::read_to_string(path) {
+                if !content.trim().is_empty() {
+                    eprintln!(
+                        "backlog-dispatch: found audit prompt at {}",
+                        path.display()
+                    );
+                    return Some(content);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Get a git diff of the ticket branch against the main branch.
+/// This scopes the audit to only the changes made by agents.
+fn get_branch_diff(workdir: &str, ticket_id: i64) -> String {
+    let main = get_main_branch(workdir);
+    let branch = worktree_branch(ticket_id);
+
+    // Try diff against main branch
+    let output = Command::new("git")
+        .args(["diff", &format!("{main}...{branch}"), "--stat"])
+        .current_dir(workdir)
+        .output();
+
+    let stat = match &output {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => String::new(),
+    };
+
+    // Get the full diff (limited to reasonable size)
+    let full_output = Command::new("git")
+        .args(["diff", &format!("{main}...{branch}")])
+        .current_dir(workdir)
+        .output();
+
+    let full_diff = match &full_output {
+        Ok(o) if o.status.success() => {
+            let raw = String::from_utf8_lossy(&o.stdout).to_string();
+            // Limit diff to ~50k chars to avoid blowing up the prompt
+            if raw.len() > 50_000 {
+                format!("{}\n\n... diff truncated at 50k chars (full diff is {} bytes) ...", &raw[..50_000], raw.len())
+            } else {
+                raw
+            }
+        }
+        _ => String::new(),
+    };
+
+    if stat.is_empty() && full_diff.is_empty() {
+        // Fallback: diff against last few commits
+        let fallback = Command::new("git")
+            .args(["diff", "HEAD~5", "--stat"])
+            .current_dir(workdir)
+            .output();
+        let fallback_stat = match &fallback {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+            _ => "No diff available.".to_string(),
+        };
+        return format!("## Changes Summary (last 5 commits)\n```\n{fallback_stat}\n```\n");
+    }
+
+    format!(
+        "## Changes Summary (branch {branch} vs {main})\n```\n{stat}\n```\n\n## Full Diff\n```diff\n{full_diff}\n```\n"
+    )
+}
+
+fn build_prompt(
+    role: &Role,
+    ticket: &Ticket,
+    service: &Service,
+    comments: &[Comment],
+    audit_enabled: bool,
+    audit_context: &str,
+) -> String {
     let ticket_data = format_ticket(ticket, service, comments);
 
+    let stages = if audit_enabled {
+        "implement → review → test → audit"
+    } else {
+        "implement → review → test"
+    };
     let pipeline_context = format!(
         "## Pipeline Context\n\
-         This ticket flows through a 3-stage pipeline: **implement → review → test**.\n\
-         Each stage is handled by a different agent. If a reviewer or tester rejects the work, \
+         This ticket flows through a multi-stage pipeline: **{stages}**.\n\
+         Each stage is handled by a different agent. If a reviewer, tester, or auditor rejects the work, \
          the ticket returns to the implementer with comments explaining what needs to change.\n\
          You are the **{}** in this pipeline.\n\n",
         role.name()
@@ -280,35 +374,67 @@ fn build_prompt(role: &Role, ticket: &Ticket, service: &Service, comments: &[Com
              If you approve, explain specifically what you verified and why it's correct.\n",
             id = ticket.id,
         ),
-        Role::Tester => format!(
-            "## Instructions — Tester\n\n\
+        Role::Tester => {
+            let success_status = if audit_enabled { "to_audit" } else { "done" };
+            let success_note = if audit_enabled { " (proceeds to audit)" } else { "" };
+            format!(
+                "## Instructions — Tester\n\n\
+                 You do NOT have Edit or Write permissions. You cannot modify files. \
+                 Your job is to **verify the implementation works**, not to implement fixes.\n\n\
+                 **FIRST**: Set ticket status to claim it:\n\
+                 `backlog_update(ticket_id={id}, status=\"testing\")`\n\n\
+                 Then:\n\
+                 1. Recall any relevant session memories.\n\
+                 2. Read the ticket description and all comments to understand what was implemented.\n\
+                 3. Find the project's test suite. Look for:\n\
+                    - `Makefile` (try `make test`)\n\
+                    - `package.json` (try `npm test`)\n\
+                    - `Cargo.toml` (try `cargo test`)\n\
+                    - `pytest.ini` / `setup.cfg` / `pyproject.toml` (try `pytest` or `uv run pytest`)\n\
+                    - Test files matching `test_*`, `*_test.*`, `*_spec.*`\n\
+                 4. **Run the full test suite** and capture the output. Do NOT skip this step. \
+                    Do NOT claim tests pass without actually running them.\n\
+                 5. Read the code paths relevant to the ticket to verify the logic is sound.\n\
+                 6. **If all tests pass and the implementation is correct{success_note}:**\n\
+                    `backlog_comment(ticket_id={id}, body=\"All tests pass. [N tests run, N passed]. [brief verification summary]\", author=\"tester\")`\n\
+                    `backlog_update(ticket_id={id}, status=\"{success_status}\")`\n\
+                 7. **If tests fail or you find issues:**\n\
+                    Include the exact test output and failure message:\n\
+                    `backlog_comment(ticket_id={id}, body=\"FAIL: [test name] — [error message]. [how to reproduce]\", author=\"tester\")`\n\
+                    `backlog_update(ticket_id={id}, status=\"todo\")`\n\
+                 8. Save any important context for future sessions.\n\n\
+                 **You MUST actually run tests.** Reading test files is not sufficient. \
+                 Report exact pass/fail counts from the test runner output.\n",
+                id = ticket.id,
+            )
+        },
+        Role::Auditor => format!(
+            "## Instructions — Auditor\n\n\
              You do NOT have Edit or Write permissions. You cannot modify files. \
-             Your job is to **verify the implementation works**, not to implement fixes.\n\n\
+             Your job is to **audit the changes against the project's rules and standards**, \
+             not to implement fixes.\n\n\
              **FIRST**: Set ticket status to claim it:\n\
-             `backlog_update(ticket_id={id}, status=\"testing\")`\n\n\
+             `backlog_update(ticket_id={id}, status=\"auditing\")`\n\n\
              Then:\n\
              1. Recall any relevant session memories.\n\
-             2. Read the ticket description and all comments to understand what was implemented.\n\
-             3. Find the project's test suite. Look for:\n\
-                - `Makefile` (try `make test`)\n\
-                - `package.json` (try `npm test`)\n\
-                - `Cargo.toml` (try `cargo test`)\n\
-                - `pytest.ini` / `setup.cfg` / `pyproject.toml` (try `pytest` or `uv run pytest`)\n\
-                - Test files matching `test_*`, `*_test.*`, `*_spec.*`\n\
-             4. **Run the full test suite** and capture the output. Do NOT skip this step. \
-                Do NOT claim tests pass without actually running them.\n\
-             5. Read the code paths relevant to the ticket to verify the logic is sound.\n\
-             6. **If all tests pass and the implementation is correct:**\n\
-                `backlog_comment(ticket_id={id}, body=\"All tests pass. [N tests run, N passed]. [brief verification summary]\", author=\"tester\")`\n\
+             2. Read the audit rules below carefully — these are the project's own conventions.\n\
+             3. Review ONLY the changes shown in the diff below. Do NOT audit the entire repo.\n\
+             4. For each rule, check whether the recent changes violate it.\n\
+             5. **If the changes comply with all rules:**\n\
+                `backlog_comment(ticket_id={id}, body=\"Audit passed. [list which rules were checked and how they passed]\", author=\"auditor\")`\n\
                 `backlog_update(ticket_id={id}, status=\"done\")`\n\
-             7. **If tests fail or you find issues:**\n\
-                Include the exact test output and failure message:\n\
-                `backlog_comment(ticket_id={id}, body=\"FAIL: [test name] — [error message]. [how to reproduce]\", author=\"tester\")`\n\
+             6. **If there are violations:**\n\
+                For each violation, comment with the file, line, rule violated, and description:\n\
+                `backlog_comment(ticket_id={id}, body=\"AUDIT VIOLATION: [rule name] — [file:line] [description]\", author=\"auditor\")`\n\
+                Then reject:\n\
                 `backlog_update(ticket_id={id}, status=\"todo\")`\n\
-             8. Save any important context for future sessions.\n\n\
-             **You MUST actually run tests.** Reading test files is not sufficient. \
-             Report exact pass/fail counts from the test runner output.\n",
+             7. Save any important context for future sessions.\n\n\
+             **Focus on the diff, not the whole codebase.** Only flag violations in changed code.\n\
+             **Be specific.** Every violation must cite a file path, line number, and which rule it breaks.\n\n\
+             ---\n\n\
+             {audit_context}\n",
             id = ticket.id,
+            audit_context = audit_context,
         ),
     };
 
@@ -623,6 +749,20 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
         }
     };
 
+    // Check for audit.md in the service's repo (use main workdir, not worktree)
+    let service_workdir = {
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (_, svc) = load_ticket(&conn, ticket_id).unwrap();
+        svc.workdir
+    };
+    let audit_prompt = find_audit_prompt(&service_workdir);
+    let audit_enabled = audit_prompt.is_some();
+    if audit_enabled {
+        eprintln!("backlog-dispatch: audit step enabled for this service");
+    } else {
+        eprintln!("backlog-dispatch: no audit.md found — audit step will be skipped");
+    }
+
     // Pipeline loop — iteration only increments when an agent is spawned
     let mut iteration = 0;
     let mut active_waits = 0;
@@ -677,6 +817,18 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
             "open" | "todo" => Role::Implementer,
             "to_review" => Role::Reviewer,
             "to_test" => Role::Tester,
+            "to_audit" => {
+                if !audit_enabled {
+                    // Shouldn't happen (tester only sets to_audit when audit is enabled)
+                    // but handle gracefully by skipping to done
+                    eprintln!(
+                        "backlog-dispatch: ticket #{} is to_audit but no audit.md found — skipping to done",
+                        ticket_id
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Role::Auditor
+            }
             "done" | "closed" => {
                 eprintln!(
                     "backlog-dispatch: ticket #{} is {} — pipeline complete",
@@ -688,7 +840,7 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
             }
             // Active statuses mean an agent is (or was) working.
             // Wait for TTL to revert it — this does NOT count as a pipeline iteration.
-            "in_progress" | "under_review" | "testing" => {
+            "in_progress" | "under_review" | "testing" | "auditing" => {
                 eprintln!(
                     "backlog-dispatch: ticket #{} is in active status '{}' — waiting for TTL revert ({}/{})",
                     ticket_id, status, active_waits + 1, MAX_ACTIVE_WAITS
@@ -710,7 +862,26 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
         iteration += 1;
         active_waits = 0; // reset wait counter after a successful spawn
 
-        let prompt = build_prompt(&role, &ticket, &service, &comments);
+        // Build audit context for auditor: rules from audit.md + diff of changes
+        let audit_context = if matches!(role, Role::Auditor) {
+            let rules = audit_prompt.as_deref().unwrap_or("");
+            let diff = get_branch_diff(
+                agent_workdir.to_str().unwrap_or(&service.workdir),
+                ticket_id,
+            );
+            format!("## Project Audit Rules\n\n{rules}\n\n---\n\n{diff}")
+        } else {
+            String::new()
+        };
+
+        let prompt = build_prompt(
+            &role,
+            &ticket,
+            &service,
+            &comments,
+            audit_enabled,
+            &audit_context,
+        );
         spawn_agent(&role, &prompt, agent_workdir.to_str().unwrap_or(&service.workdir), &log_file);
 
         // Let DB writes from the agent settle before re-reading

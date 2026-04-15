@@ -106,12 +106,16 @@ One-shot: searches for a service by hint, then submits a ticket. Tries exact nam
 Transitions are **enforced** — `backlog_update` rejects invalid status changes.
 
 ```
-open -> todo -> in_progress -> to_review -> under_review -> to_test -> testing -> done -> closed
-  |      ^                          |              |                       |
-  |      +--------------------------+--------------+-----------------------+
-  |                           (rejection: back to todo with comments)
-  |
-  +-> done  (staleness shortcut: triage finds it already fixed)
+open -> todo -> in_progress -> to_review -> under_review -> to_test -> testing -+-> done -> closed
+  |      ^                          |              |                       |    |
+  |      +--------------------------+--------------+-----------------------+    |
+  |                           (rejection: back to todo with comments)           |
+  |                                                                             |
+  +-> done  (staleness shortcut: triage finds it already fixed)                 |
+                                                                                |
+  +--- to_audit -> auditing -> done  (optional, if audit.md exists)  <----------+
+  |         ^          |
+  |         +----------+  (rejection: back to todo)
   
 Any active status -> needs_input  (agent requests user input)
 needs_input -> todo              (user responds via dashboard)
@@ -124,7 +128,9 @@ Valid transitions:
 - `to_review` → under_review, needs_input
 - `under_review` → to_test (approve), todo (reject), needs_input
 - `to_test` → testing, needs_input
-- `testing` → done (approve), todo (reject), needs_input
+- `testing` → done (no audit), to_audit (audit enabled), todo (reject), needs_input
+- `to_audit` → auditing, needs_input
+- `auditing` → done (approve), todo (reject), needs_input
 - `done` → closed
 - `closed` → (terminal)
 - `needs_input` → todo
@@ -133,6 +139,7 @@ Valid transitions:
 - `in_progress` reverts to `todo`
 - `under_review` reverts to `to_review`
 - `testing` reverts to `to_test`
+- `auditing` reverts to `to_audit`
 
 TTL is checked on every `get_db()` call. Comments on active tickets reset the timer.
 
@@ -145,13 +152,28 @@ TTL is checked on every `get_db()` call. Comments on active tickets reset the ti
 
 ## Dispatch Pipeline
 
-The `backlog-dispatch` binary manages a 3-stage pipeline per ticket. It is spawned automatically by `backlog_submit`/`backlog_report` if the binary is on PATH, the service has a `workdir`, and `dispatch_enabled` is true for the service.
+The `backlog-dispatch` binary manages a multi-stage pipeline per ticket. It is spawned by the nudge system when tickets are actionable. The pipeline has 3 mandatory stages plus an optional audit stage.
 
 | Stage | Role | Pulls From | On Success | On Rejection | Tools |
 |-------|------|-----------|------------|-------------|-------|
 | Implement | Implementer | open/todo | to_review | comment + todo | Edit, Write, Read, Bash, Glob, Grep + backlog + remember |
 | Review | Reviewer | to_review | to_test | comment + todo | Read, Glob, Grep + git commands + backlog + remember |
-| Test | Tester | to_test | done | comment + todo | Read, Glob, Grep + test runners + backlog + remember |
+| Test | Tester | to_test | done or to_audit | comment + todo | Read, Glob, Grep + test runners + backlog + remember |
+| Audit | Auditor | to_audit | done | comment + todo | Read, Glob, Grep + git commands + backlog + remember |
+
+### Audit Step (Optional)
+
+The audit step is **automatically enabled** when the service's repo contains an audit rules file at one of:
+- `.claude/commands/audit.md`
+- `docs/rules/audit.md`
+
+When enabled:
+- The tester sets status to `to_audit` instead of `done` on success
+- The auditor agent receives the audit rules from the file plus a `git diff` of the ticket branch vs main
+- The auditor only checks **changes made by agents**, not the entire codebase
+- If the audit passes, status moves to `done`; if violations are found, status goes back to `todo` with comments
+
+When no audit file exists, the test step goes directly to `done` (3-stage pipeline).
 
 Pipeline loop: max 10 agent spawns (iterations). If an active status is detected, dispatch waits for TTL revert (30s polls, max 40 waits = 20 min) without counting as an iteration. 5s settle delay between agent exit and status re-read.
 
