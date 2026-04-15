@@ -175,7 +175,7 @@ When enabled:
 
 When no audit file exists, the test step goes directly to `done` (3-stage pipeline).
 
-Pipeline loop: max 10 agent spawns (iterations). If an active status is detected, dispatch waits for TTL revert (30s polls, max 40 waits = 20 min) without counting as an iteration. 5s settle delay between agent exit and status re-read.
+Pipeline loop: max 10 **rejections** (ticket bouncing back to todo). Forward progress (implement → review → test → audit) does not count against the limit, only actual rejections do. If an active status is detected, dispatch waits for TTL revert (30s polls, max 40 waits = 20 min). 5s settle delay between agent exit and status re-read.
 
 ### Dispatch CLI
 ```

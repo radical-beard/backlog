@@ -10,8 +10,8 @@ use std::time::Duration;
 const DB_PATH: &str = ".local/share/backlog/backlog.db";
 const LOG_DIR: &str = ".local/share/backlog/logs";
 const WORKTREE_DIR: &str = ".local/share/backlog/worktrees";
-const MAX_PIPELINE_ITERATIONS: usize = 10;
-const MAX_ACTIVE_WAITS: usize = 40; // 40 * 30s = 20 min, separate from pipeline iterations
+const MAX_REJECTIONS: usize = 10;
+const MAX_ACTIVE_WAITS: usize = 40; // 40 * 30s = 20 min, separate from rejections
 const SETTLE_DELAY: Duration = Duration::from_secs(5);
 const STALE_CHECK_DELAY: Duration = Duration::from_secs(30);
 
@@ -763,15 +763,18 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
         eprintln!("backlog-dispatch: no audit.md found — audit step will be skipped");
     }
 
-    // Pipeline loop — iteration only increments when an agent is spawned
-    let mut iteration = 0;
+    // Pipeline loop — rejections counts how many times the ticket bounces back to todo.
+    // Spawns is just for logging. The cap is on rejections, not total agent spawns.
+    let mut rejections = 0;
+    let mut spawns = 0;
+    let mut advanced_past_todo = false;
     let mut active_waits = 0;
 
     loop {
-        if iteration >= MAX_PIPELINE_ITERATIONS {
+        if rejections >= MAX_REJECTIONS {
             eprintln!(
-                "backlog-dispatch: reached max iterations ({}) for ticket #{} — aborting",
-                MAX_PIPELINE_ITERATIONS, ticket_id
+                "backlog-dispatch: ticket #{} rejected {} times — aborting",
+                ticket_id, rejections
             );
             return ExitCode::from(1);
         }
@@ -806,18 +809,35 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
         let status = ticket.status.as_str();
 
         eprintln!(
-            "backlog-dispatch: pipeline step {}/{} — ticket #{} status: {}",
-            iteration + 1,
-            MAX_PIPELINE_ITERATIONS,
+            "backlog-dispatch: spawn {} (rejections {}/{}) — ticket #{} status: {}",
+            spawns + 1,
+            rejections,
+            MAX_REJECTIONS,
             ticket_id,
             status
         );
 
         let role = match status {
-            "open" | "todo" => Role::Implementer,
-            "to_review" => Role::Reviewer,
-            "to_test" => Role::Tester,
-            "to_audit" => {
+            "open" | "todo" => {
+                if advanced_past_todo {
+                    rejections += 1;
+                    eprintln!(
+                        "backlog-dispatch: ticket #{} rejected (back to {}) — rejection {}/{}",
+                        ticket_id, status, rejections, MAX_REJECTIONS
+                    );
+                    if rejections >= MAX_REJECTIONS {
+                        eprintln!(
+                            "backlog-dispatch: ticket #{} rejected {} times — aborting",
+                            ticket_id, rejections
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
+                Role::Implementer
+            }
+            "to_review" => { advanced_past_todo = true; Role::Reviewer }
+            "to_test" => { advanced_past_todo = true; Role::Tester }
+            "to_audit" => { advanced_past_todo = true;
                 if !audit_enabled {
                     // Shouldn't happen (tester only sets to_audit when audit is enabled)
                     // but handle gracefully by skipping to done
@@ -839,7 +859,7 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             // Active statuses mean an agent is (or was) working.
-            // Wait for TTL to revert it — this does NOT count as a pipeline iteration.
+            // Wait for TTL to revert it — does NOT count as a rejection.
             "in_progress" | "under_review" | "testing" | "auditing" => {
                 eprintln!(
                     "backlog-dispatch: ticket #{} is in active status '{}' — waiting for TTL revert ({}/{})",
@@ -858,8 +878,7 @@ fn run_dispatch(ticket_id: i64) -> ExitCode {
             }
         };
 
-        // Spawning an agent counts as a pipeline iteration
-        iteration += 1;
+        spawns += 1;
         active_waits = 0; // reset wait counter after a successful spawn
 
         // Build audit context for auditor: rules from audit.md + diff of changes
