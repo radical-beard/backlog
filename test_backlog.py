@@ -51,6 +51,10 @@ async def main():
     sid = r["service"]["id"]
     print(f"[PASS] registered service id={sid}")
 
+    r = json.loads(await server.backlog_register("bad-concurrency", "Bad service", workdir=_test_repo, max_concurrency=0))
+    assert not r["ok"] and "max_concurrency" in r["error"]
+    print("[PASS] register rejects max_concurrency < 1")
+
     # 2. Search
     r = json.loads(await server.backlog_search("auth"))
     assert r["ok"] and len(r["results"]) > 0
@@ -605,6 +609,10 @@ async def main():
     assert r["ok"] and r["ticket"]["status"] == "closed"
     assert r["ticket"]["commit_hash"] == "first_hash"
     print(f"[PASS] re-close with existing commit_hash does not require it again")
+
+    r = json.loads(await server.backlog_update(reclose_tid, commit_hash=""))
+    assert not r["ok"] and "commit_hash" in r["error"]
+    print("[PASS] closed ticket commit_hash cannot be cleared")
 
     # 66. Updating commit_hash without closing is allowed
     r = json.loads(await server.backlog_submit(sid, "Hash update test", type="task"))
