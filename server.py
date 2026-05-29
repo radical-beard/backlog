@@ -323,6 +323,8 @@ if not args.report_only:
             return json.dumps({"ok": False, "error": f"workdir does not exist or is not a directory: {workdir}"})
         if not _is_git_repo(workdir):
             return json.dumps({"ok": False, "error": f"workdir is not inside a git repository: {workdir}. A service must be backed by a git repo to be registered."})
+        if max_concurrency < 1:
+            return json.dumps({"ok": False, "error": "max_concurrency must be at least 1"})
         db = await get_db()
         try:
             # Check if another service already uses this workdir
@@ -777,6 +779,8 @@ if not args.report_only:
                     return json.dumps({"ok": False, "error": f"Invalid transition: '{current}' -> '{status}'. Allowed: {', '.join(allowed) or 'none'}"})
                 if status == "closed" and not commit_hash and not ticket["commit_hash"]:
                     return json.dumps({"ok": False, "error": "commit_hash is required when closing a ticket"})
+                if status == "closed" and commit_hash is not None and not commit_hash.strip():
+                    return json.dumps({"ok": False, "error": "commit_hash cannot be empty when closing a ticket"})
                 updates.append("status = ?")
                 params.append(status)
                 if status in ACTIVE_STATUS_REVERT:
@@ -831,8 +835,10 @@ if not args.report_only:
                 params.append(new_body)
 
             if commit_hash is not None:
+                if ticket["status"] == "closed" and not commit_hash.strip():
+                    return json.dumps({"ok": False, "error": "commit_hash cannot be cleared on a closed ticket"})
                 updates.append("commit_hash = ?")
-                params.append(commit_hash)
+                params.append(commit_hash.strip())
 
             if not updates:
                 return json.dumps({"ok": False, "error": "Nothing to update — provide at least one field to change"})
